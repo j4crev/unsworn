@@ -30,8 +30,3 @@ opt-level = "z"
 lto = "fat"
 codegen-units = 1
 panic = "abort"
-
-[patch.crates-io]
-dimedb = { path = "../dimedb" }
-dimedb-consensus = { path = "../dimedb/consensus" }
-dimedb-wasm = { path = "../dimedb/wasm" }
