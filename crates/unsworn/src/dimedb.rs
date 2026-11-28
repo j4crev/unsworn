@@ -36,9 +36,9 @@ use http_body_util::{BodyExt, Limited};
 use serde_json::Value;
 #[cfg(feature = "dimedb")]
 use serde_json::json;
+use unsworn_core::config::DimeDbMode;
 #[cfg(feature = "dimedb")]
 use unsworn_core::config::DimeDbReadConsistency;
-use unsworn_core::config::DimeDbMode;
 use unsworn_core::dimedb::DimeDbConfig;
 
 use crate::server::support::{HttpClient, full};
@@ -220,7 +220,9 @@ impl DimeBackend {
                                 if let Err(e) = node.hot_swap_async(wasm_bytes).await {
                                     tracing::warn!(error = %e, "cluster-wide dimedb rule hot-swap failed");
                                 } else {
-                                    tracing::info!("replicated dimedb Wasm rule hot-swap across cluster");
+                                    tracing::info!(
+                                        "replicated dimedb Wasm rule hot-swap across cluster"
+                                    );
                                 }
                             });
                         }
@@ -338,7 +340,9 @@ impl DimeBackend {
         #[cfg(feature = "dimedb")]
         if let BackendInner::Cluster { auth_token, .. } = &self.inner {
             return match auth_token {
-                Some(expected) => provided.is_some_and(|p| ct_eq(p.as_bytes(), expected.as_bytes())),
+                Some(expected) => {
+                    provided.is_some_and(|p| ct_eq(p.as_bytes(), expected.as_bytes()))
+                }
                 None => true,
             };
         }

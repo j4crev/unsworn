@@ -2096,8 +2096,7 @@ impl<'h> Compiler<'h> {
                             let addr =
                                 self.subst(&p.addr, &format!("{loc}.cluster.peers[{i}].addr"));
                             let peer_url = p.url.as_ref().map(|u| {
-                                let sub =
-                                    self.subst(u, &format!("{loc}.cluster.peers[{i}].url"));
+                                let sub = self.subst(u, &format!("{loc}.cluster.peers[{i}].url"));
                                 self.check_url(&sub, &format!("{loc}.cluster.peers[{i}].url"));
                                 sub.trim_end_matches('/').to_string()
                             });

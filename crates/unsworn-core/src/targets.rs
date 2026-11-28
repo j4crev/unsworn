@@ -554,7 +554,8 @@ before = ["src/a.ts#check"]
 
     #[test]
     fn serverless_targets_reject_embedded_and_cluster_dimedb() {
-        let mut p = project("[[route]]\npath = \"/ping\"\nrespond = { status = 200, text = \"ok\" }\n");
+        let mut p =
+            project("[[route]]\npath = \"/ping\"\nrespond = { status = 200, text = \"ok\" }\n");
         let base_cfg = |mode| crate::dimedb::DimeDbConfig {
             mode,
             schema_path: "dimedb.toml".into(),
@@ -599,14 +600,18 @@ before = ["src/a.ts#check"]
             for target in ["cloudflare", "vercel", "netlify", "lambda"] {
                 let diags = check(&p, target);
                 assert!(
-                    diags.iter().any(|d| d.is_error() && d.location == "[dimedb].mode"),
+                    diags
+                        .iter()
+                        .any(|d| d.is_error() && d.location == "[dimedb].mode"),
                     "expected [dimedb].mode error for {mode:?} on {target}, got {diags:?}"
                 );
             }
         }
 
         // Remote mode is allowed on all serverless targets.
-        p.dimedb = Some(std::sync::Arc::new(base_cfg(crate::config::DimeDbMode::Remote)));
+        p.dimedb = Some(std::sync::Arc::new(base_cfg(
+            crate::config::DimeDbMode::Remote,
+        )));
         for target in ["cloudflare", "vercel", "netlify", "lambda"] {
             let diags = check(&p, target);
             assert!(

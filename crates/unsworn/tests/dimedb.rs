@@ -745,7 +745,10 @@ peers = [{peers_toml}]
             if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
                 break;
             }
-            assert!(Instant::now() < deadline, "node on port {port} did not start");
+            assert!(
+                Instant::now() < deadline,
+                "node on port {port} did not start"
+            );
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
     }
@@ -880,9 +883,7 @@ async fn dimedb_remote_mode_multi_url_failover() {
                         http::Response::builder()
                             .status(503)
                             .header("content-type", "application/json")
-                            .body(Full::new(Bytes::from_static(
-                                br#"{"error":"not leader"}"#,
-                            )))
+                            .body(Full::new(Bytes::from_static(br#"{"error":"not leader"}"#)))
                             .unwrap(),
                     )
                 });
