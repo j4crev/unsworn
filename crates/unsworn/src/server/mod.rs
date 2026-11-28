@@ -492,6 +492,17 @@ async fn serve_connection<I>(
             async move {
                 let accept = req.headers().get(http::header::ACCEPT_ENCODING).cloned();
                 let method = req.method().clone();
+                if method == http::Method::POST
+                    && let Some(op) = crate::dimedb::parse_internal_path(req.uri().path())
+                {
+                    let generation = shared.generation.load();
+                    if let Some(backend) = &generation.dimedb
+                        && backend.is_cluster()
+                    {
+                        let resp = handle_cluster_forward(backend, req, &op).await;
+                        return Ok::<_, std::convert::Infallible>(resp);
+                    }
+                }
                 let resp = host::handle(shared, req, peer, is_tls).await;
                 let resp = if options.compression {
                     compress::maybe_compress(&method, accept.as_ref(), resp)
@@ -514,6 +525,49 @@ async fn serve_connection<I>(
         _ = conn => {}
         _ = silent => tracing::debug!(%peer, "closing a connection that sent no request"),
     }
+}
+
+async fn handle_cluster_forward(
+    backend: &DimeBackend,
+    req: Request<Incoming>,
+    op: &str,
+) -> Response<Body> {
+    use http_body_util::{BodyExt, Limited};
+
+    let tok = req
+        .headers()
+        .get(crate::dimedb::CLUSTER_TOKEN_HEADER)
+        .and_then(|v| v.to_str().ok());
+    if !backend.verify_cluster_token(tok) {
+        return json_status(403, serde_json::json!({ "error": "forbidden" }));
+    }
+    let Ok(collected) = Limited::new(req.into_body(), 4 * 1024 * 1024)
+        .collect()
+        .await
+    else {
+        return json_status(400, serde_json::json!({ "error": "invalid body" }));
+    };
+    let Ok(input) = serde_json::from_slice::<serde_json::Value>(&collected.to_bytes()) else {
+        return json_status(400, serde_json::json!({ "error": "invalid JSON" }));
+    };
+    match backend.dispatch_local(op, &input).await {
+        Ok((status, val)) => json_status(status, val),
+        Err(crate::dimedb::DimeError::Unavailable(msg)) => {
+            json_status(503, serde_json::json!({ "error": msg }))
+        }
+        Err(crate::dimedb::DimeError::Client(msg)) => {
+            json_status(400, serde_json::json!({ "error": msg }))
+        }
+    }
+}
+
+fn json_status(status: u16, val: serde_json::Value) -> Response<Body> {
+    let bytes = serde_json::to_vec(&val).unwrap_or_else(|_| b"{}".to_vec());
+    Response::builder()
+        .status(status)
+        .header("content-type", "application/json")
+        .body(support::full(bytes::Bytes::from(bytes)))
+        .expect("json response")
 }
 
 async fn shutdown_signal() {

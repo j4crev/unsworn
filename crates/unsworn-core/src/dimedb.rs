@@ -7,7 +7,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::config::DimeDbMode;
+use crate::config::{DimeDbMode, DimeDbReadConsistency};
 use crate::policy::HandlerRef;
 
 /// Built-in virtual runtime name for dimeDB handlers (`ctx.call` and MCP tools).
@@ -186,6 +186,25 @@ struct RawDimeVariant {
     fields: Vec<DimeField>,
 }
 
+/// Compiled peer entry for `mode = "cluster"`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DimeDbPeer {
+    pub id: u64,
+    pub addr: String,
+    pub url: Option<String>,
+}
+
+/// Compiled consensus cluster settings for `mode = "cluster"`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DimeDbClusterConfig {
+    pub node_id: u64,
+    pub listen: String,
+    pub peers: Vec<DimeDbPeer>,
+    pub auth_token: Option<String>,
+    pub read_consistency: DimeDbReadConsistency,
+    pub forward_to_leader: bool,
+}
+
 /// Compiled `[dimedb]` configuration stored on [`crate::Project`].
 #[derive(Debug, Clone)]
 pub struct DimeDbConfig {
@@ -199,6 +218,8 @@ pub struct DimeDbConfig {
     pub dir: String,
     pub rules_path: Option<String>,
     pub url: Option<String>,
+    pub urls: Vec<String>,
+    pub cluster: Option<DimeDbClusterConfig>,
     pub headers: BTreeMap<String, String>,
     pub retry_window: Option<Duration>,
     pub lookup_window: Option<Duration>,

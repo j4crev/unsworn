@@ -1674,14 +1674,38 @@ mcp_tables      = ["accounts"]              # optional allowlist of table names 
 mcp_lookup      = true                      # expose <prefix>_lookup as an MCP tool (default: true)
 ```
 
+For `mode = "cluster"` (embedded Raft consensus across 3–5 Unsworn nodes with
+unattended RPO=0 automatic failover, transparent follower-to-leader forwarding,
+and cluster-wide atomic Wasm rule hot-swap):
+
+```toml
+[dimedb]
+mode   = "cluster"
+schema = "dimedb.toml"
+rules  = "rules/wallet.wasm"
+dir    = "data/dimedb"
+
+[dimedb.cluster]
+node_id           = 1
+listen            = "10.0.0.1:9101"
+auth_token        = "{env.DIMEDB_CLUSTER_TOKEN}" # required for non-loopback listen
+read_consistency  = "linearizable"               # "linearizable" (default) | "local"
+forward_to_leader = true                         # transparent follower->leader forwarding (default: true)
+peers = [
+  { id = 2, addr = "10.0.0.2:9101", url = "http://10.0.0.2:8080" },
+  { id = 3, addr = "10.0.0.3:9101", url = "http://10.0.0.3:8080" },
+]
+```
+
 For `mode = "remote"` (which works even when `unsworn` is built with
-`--no-default-features` without the `dimedb` Cargo feature):
+`--no-default-features` without the `dimedb` Cargo feature; pass `url` for a
+single node or `urls` for automatic multi-node failover):
 
 ```toml
 [dimedb]
 mode    = "remote"
 schema  = "dimedb.toml"
-url     = "https://dime.internal:8080"
+urls    = ["https://dime-1.internal:8080", "https://dime-2.internal:8080", "https://dime-3.internal:8080"]
 headers = { Authorization = "Bearer {env.DIMEDB_TOKEN}" }
 ```
 

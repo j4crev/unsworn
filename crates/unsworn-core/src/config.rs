@@ -55,8 +55,57 @@ pub enum DimeDbMode {
     /// Embedded in-process WAL + WebAssembly rules (VPS, container, local dev).
     #[default]
     Embedded,
+    /// Embedded Raft-consensus cluster with RPO=0 replication and automatic failover.
+    Cluster,
     /// Remote HTTP dimeDB server (AWS Lambda, Vercel, edge, multi-node).
     Remote,
+}
+
+/// Read consistency level for `mode = "cluster"`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, serde::Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DimeDbReadConsistency {
+    /// Linearizable reads confirmed via Raft `ReadIndex` on the leader.
+    #[default]
+    Linearizable,
+    /// Fast local reads from the node's committed state (may lag slightly on followers).
+    Local,
+}
+
+/// One peer in a `[dimedb.cluster]` quorum.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RawDimeDbPeer {
+    /// Unique non-zero node ID of this peer.
+    pub id: u64,
+    /// Raft TCP address (`host:port`) of this peer.
+    pub addr: String,
+    /// Optional HTTP base URL of this peer's Unsworn server for transparent
+    /// follower-to-leader forwarding.
+    pub url: Option<String>,
+}
+
+/// `[dimedb.cluster]`: Raft consensus settings for `mode = "cluster"`.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RawDimeDbCluster {
+    /// Unique non-zero ID of this node in the cluster.
+    pub node_id: u64,
+    /// Local TCP bind address for Raft peer traffic (e.g. `"127.0.0.1:9101"`).
+    pub listen: String,
+    /// Other voting peers in the cluster.
+    #[serde(default)]
+    pub peers: Vec<RawDimeDbPeer>,
+    /// Pre-shared authentication token for Raft peer traffic and leader forwarding
+    /// (supports `{env.VAR}`; required for non-loopback `listen`).
+    pub auth_token: Option<String>,
+    /// Read consistency (`"linearizable"` default, or `"local"`).
+    #[serde(default)]
+    pub read_consistency: DimeDbReadConsistency,
+    /// Transparently forward writes and linearizable reads from followers to the
+    /// current leader using peers' `url`. Default: `true`.
+    #[serde(default = "default_true")]
+    pub forward_to_leader: bool,
 }
 
 /// `[dimedb]`: durable transactional state with at-most-once `request_id`s,
@@ -64,17 +113,22 @@ pub enum DimeDbMode {
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RawDimeDb {
-    /// `"embedded"` (default) or `"remote"`.
+    /// `"embedded"` (default), `"cluster"`, or `"remote"`.
     #[serde(default)]
     pub mode: DimeDbMode,
     /// Path to `dimedb.toml`, relative to the project root.
     pub schema: String,
-    /// Database directory for `mode = "embedded"`. Default: `"data/dimedb"`.
+    /// Database directory for `mode = "embedded"` / `"cluster"`. Default: `"data/dimedb"`.
     pub dir: Option<String>,
-    /// Compiled WebAssembly rules `.wasm` file for `mode = "embedded"`.
+    /// Compiled WebAssembly rules `.wasm` file for `mode = "embedded"` / `"cluster"`.
     pub rules: Option<String>,
     /// Remote dimeDB server URL for `mode = "remote"`.
     pub url: Option<String>,
+    /// Multiple remote dimeDB node URLs for `mode = "remote"` with automatic failover.
+    #[serde(default)]
+    pub urls: Vec<String>,
+    /// Consensus cluster settings for `mode = "cluster"`.
+    pub cluster: Option<RawDimeDbCluster>,
     /// Optional HTTP headers (supports `${env:...}`) sent to the remote dimeDB server.
     #[serde(default)]
     pub headers: BTreeMap<String, String>,

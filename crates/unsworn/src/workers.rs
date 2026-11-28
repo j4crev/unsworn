@@ -633,7 +633,10 @@ impl Pools {
             return tokio::time::timeout(function.timeout, backend.dispatch(op, input))
                 .await
                 .map_err(|_| calls::Failure::new(504, "dimedb request timed out"))?
-                .map_err(|e| calls::Failure::new(400, e));
+                .map_err(|e| match e {
+                    crate::dimedb::DimeError::Unavailable(msg) => calls::Failure::new(503, msg),
+                    crate::dimedb::DimeError::Client(msg) => calls::Failure::new(400, msg),
+                });
         }
         let Some(pool) = self.pools.get(&function.handler.runtime) else {
             return Err(calls::Failure::new(
