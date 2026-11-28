@@ -2036,8 +2036,17 @@ impl<'h> Compiler<'h> {
             .url
             .as_ref()
             .map(|u| self.subst(u, &format!("{loc}.url")));
+        let mut urls: Vec<String> = Vec::new();
+        if let Some(u) = &url {
+            urls.push(u.trim_end_matches('/').to_string());
+        }
+        for (i, u) in raw.urls.iter().enumerate() {
+            let sub = self.subst(u, &format!("{loc}.urls[{i}]"));
+            urls.push(sub.trim_end_matches('/').to_string());
+        }
+        let mut cluster_cfg = None;
         match raw.mode {
-            config::DimeDbMode::Embedded => {
+            config::DimeDbMode::Embedded | config::DimeDbMode::Cluster => {
                 if let Some(rules) = &raw.rules {
                     if !self.host.exists(rules) {
                         self.diags.push(
@@ -2053,23 +2062,86 @@ impl<'h> Compiler<'h> {
                 } else {
                     self.diags.error(
                         format!("{loc}.rules"),
-                        "embedded [dimedb] requires `rules` pointing to a compiled .wasm module",
+                        "embedded/cluster [dimedb] requires `rules` pointing to a compiled .wasm module",
                     );
+                }
+                if raw.mode == config::DimeDbMode::Cluster {
+                    if let Some(cl) = &raw.cluster {
+                        if cl.node_id == 0 {
+                            self.diags.error(
+                                format!("{loc}.cluster.node_id"),
+                                "cluster `node_id` must be >= 1",
+                            );
+                        }
+                        let listen = self.subst(&cl.listen, &format!("{loc}.cluster.listen"));
+                        let auth_token = cl
+                            .auth_token
+                            .as_ref()
+                            .map(|t| self.subst_secret(t, &format!("{loc}.cluster.auth_token")));
+                        let mut seen_ids = std::collections::BTreeSet::new();
+                        seen_ids.insert(cl.node_id);
+                        let mut peers = Vec::with_capacity(cl.peers.len());
+                        for (i, p) in cl.peers.iter().enumerate() {
+                            if p.id == 0 {
+                                self.diags.error(
+                                    format!("{loc}.cluster.peers[{i}].id"),
+                                    "peer `id` must be >= 1",
+                                );
+                            } else if !seen_ids.insert(p.id) {
+                                self.diags.error(
+                                    format!("{loc}.cluster.peers[{i}].id"),
+                                    format!("duplicate cluster peer id {}", p.id),
+                                );
+                            }
+                            let addr =
+                                self.subst(&p.addr, &format!("{loc}.cluster.peers[{i}].addr"));
+                            let peer_url = p.url.as_ref().map(|u| {
+                                let sub = self.subst(u, &format!("{loc}.cluster.peers[{i}].url"));
+                                self.check_url(&sub, &format!("{loc}.cluster.peers[{i}].url"));
+                                sub.trim_end_matches('/').to_string()
+                            });
+                            peers.push(crate::dimedb::DimeDbPeer {
+                                id: p.id,
+                                addr,
+                                url: peer_url,
+                            });
+                        }
+                        cluster_cfg = Some(crate::dimedb::DimeDbClusterConfig {
+                            node_id: cl.node_id,
+                            listen,
+                            peers,
+                            auth_token,
+                            read_consistency: cl.read_consistency,
+                            forward_to_leader: cl.forward_to_leader,
+                        });
+                    } else {
+                        self.diags.error(
+                            format!("{loc}.cluster"),
+                            "cluster [dimedb] requires a `[dimedb.cluster]` section",
+                        );
+                    }
                 }
             }
             config::DimeDbMode::Remote => {
-                if let Some(u) = &url {
-                    self.check_url(u, &format!("{loc}.url"));
-                    self.warn_plain_http(
-                        u,
-                        &format!("{loc}.url"),
-                        "dimedb commands and credentials travel in plaintext",
-                    );
-                } else {
+                if urls.is_empty() {
                     self.diags.error(
                         format!("{loc}.url"),
-                        "remote [dimedb] requires `url` pointing to a dimeDB server",
+                        "remote [dimedb] requires `url` or `urls` pointing to dimeDB server(s)",
                     );
+                } else {
+                    for (i, u) in urls.iter().enumerate() {
+                        let at = if raw.url.is_some() && i == 0 {
+                            format!("{loc}.url")
+                        } else {
+                            format!("{loc}.urls[{i}]")
+                        };
+                        self.check_url(u, &at);
+                        self.warn_plain_http(
+                            u,
+                            &at,
+                            "dimedb commands and credentials travel in plaintext",
+                        );
+                    }
                 }
             }
         }
@@ -2127,6 +2199,8 @@ impl<'h> Compiler<'h> {
             dir: raw.dir.clone().unwrap_or_else(|| "data/dimedb".into()),
             rules_path: raw.rules.clone(),
             url: url.map(|u| u.trim_end_matches('/').to_string()),
+            urls,
+            cluster: cluster_cfg,
             headers,
             retry_window: raw.retry_window.map(|d| d.0),
             lookup_window: raw.lookup_window.map(|d| d.0),

@@ -26,9 +26,14 @@ pub fn check(project: &Project, target: &str) -> Vec<Diagnostic> {
         "cloudflare" => cloudflare(project),
         // The server itself runs there, in a container, so what's
         // reported is the little that differs, and nothing after it.
-        "lambda" => return lambda(project),
+        "lambda" => {
+            let mut out = lambda(project);
+            check_serverless_dimedb(project, "lambda", &mut out);
+            return out;
+        }
         _ => functions(project, target),
     };
+    check_serverless_dimedb(project, target, &mut out);
     // Spans are sent from every target; metrics and logs are server-only.
     if let Some(telemetry) = &project.telemetry {
         let server_only = [
@@ -72,6 +77,27 @@ pub fn check(project: &Project, target: &str) -> Vec<Diagnostic> {
 
 /// File extensions a JS host can import as a handler module.
 const ISOLATE_EXTENSIONS: &[&str] = &["js", "mjs", "cjs", "ts", "mts", "cts", "jsx", "tsx"];
+
+fn check_serverless_dimedb(project: &Project, target: &str, out: &mut Vec<Diagnostic>) {
+    if let Some(dime) = &project.dimedb
+        && matches!(
+            dime.mode,
+            crate::config::DimeDbMode::Embedded | crate::config::DimeDbMode::Cluster
+        )
+    {
+        out.push(
+            Diagnostic::error(
+                "[dimedb].mode",
+                format!(
+                    "`mode = \"{:?}\"` cannot run on {target}: ephemeral serverless instances cannot hold local WAL or Raft quorum state",
+                    dime.mode
+                )
+                .to_lowercase(),
+            )
+            .hint("set `[dimedb] mode = \"remote\"` with `url` or `urls` pointing to your dimeDB server/cluster"),
+        );
+    }
+}
 
 /// What runs differently, or not at all, on Cloudflare Workers.
 fn cloudflare(project: &Project) -> Vec<Diagnostic> {
@@ -522,6 +548,75 @@ before = ["src/a.ts#check"]
             assert_eq!(
                 errors,
                 [format!("a Unix socket can't be reached from {target}")]
+            );
+        }
+    }
+
+    #[test]
+    fn serverless_targets_reject_embedded_and_cluster_dimedb() {
+        let mut p =
+            project("[[route]]\npath = \"/ping\"\nrespond = { status = 200, text = \"ok\" }\n");
+        let base_cfg = |mode| crate::dimedb::DimeDbConfig {
+            mode,
+            schema_path: "dimedb.toml".into(),
+            schema_toml: String::new(),
+            lock_path: "dimedb.lock".into(),
+            lock_toml: String::new(),
+            lock_dirty: false,
+            schema: crate::dimedb::DimeSchema {
+                app: crate::dimedb::DimeApp {
+                    name: "Test".into(),
+                    version: 1,
+                },
+                tables: Vec::new(),
+                commands: Vec::new(),
+                replies: Vec::new(),
+            },
+            dir: "data/dimedb".into(),
+            rules_path: Some("rules.wasm".into()),
+            url: Some("https://dime.internal:8080".into()),
+            urls: vec!["https://dime.internal:8080".into()],
+            cluster: None,
+            headers: std::collections::BTreeMap::new(),
+            retry_window: None,
+            lookup_window: None,
+            prefix: "dimedb".into(),
+            mcp: false,
+            mcp_commands: None,
+            mcp_tables: None,
+            mcp_lookup: false,
+            fuel_per_check: 200_000,
+            max_rows: None,
+            max_request_ids: None,
+            disk_limit: None,
+        };
+
+        for mode in [
+            crate::config::DimeDbMode::Embedded,
+            crate::config::DimeDbMode::Cluster,
+        ] {
+            p.dimedb = Some(std::sync::Arc::new(base_cfg(mode)));
+            assert_eq!(check(&p, "server"), vec![]);
+            for target in ["cloudflare", "vercel", "netlify", "lambda"] {
+                let diags = check(&p, target);
+                assert!(
+                    diags
+                        .iter()
+                        .any(|d| d.is_error() && d.location == "[dimedb].mode"),
+                    "expected [dimedb].mode error for {mode:?} on {target}, got {diags:?}"
+                );
+            }
+        }
+
+        // Remote mode is allowed on all serverless targets.
+        p.dimedb = Some(std::sync::Arc::new(base_cfg(
+            crate::config::DimeDbMode::Remote,
+        )));
+        for target in ["cloudflare", "vercel", "netlify", "lambda"] {
+            let diags = check(&p, target);
+            assert!(
+                diags.iter().all(|d| d.location != "[dimedb].mode"),
+                "remote dimedb should be allowed on {target}, got {diags:?}"
             );
         }
     }

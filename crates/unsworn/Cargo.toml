@@ -13,17 +13,19 @@ path = "src/main.rs"
 
 [features]
 default = ["dimedb"]
-# Embeds `dimedb` + `dimedb-wasm` in-process for `mode = "embedded"`.
+# Embeds `dimedb` + `dimedb-wasm` (+ `dimedb-consensus`) in-process for
+# `mode = "embedded"` and `mode = "cluster"`.
 # Disable with `--no-default-features` for slim builds (remote mode still works).
-dimedb = ["dep:dimedb", "dep:dimedb-wasm"]
+dimedb = ["dep:dimedb", "dep:dimedb-consensus", "dep:dimedb-wasm", "dimedb-wasm/consensus"]
 
 [dependencies]
 arc-swap = "1.9.5"
 async-compression = { version = "0.4.52", features = ["tokio", "gzip", "brotli", "zstd"] }
 bytes = "1.12.1"
 clap = { version = "4.6.7", features = ["derive", "env"] }
-dimedb = { version = "0.2.0", optional = true }
-dimedb-wasm = { version = "0.2.0", optional = true }
+dimedb = { version = "0.3.0", optional = true }
+dimedb-consensus = { version = "0.3.0", optional = true }
+dimedb-wasm = { version = "0.3.0", optional = true }
 futures-util = "0.3.34"
 http = "1.5.0"
 http-body = "1.1.0"

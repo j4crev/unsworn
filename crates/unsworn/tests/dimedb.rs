@@ -666,3 +666,322 @@ rules = "rules.wasm"
     assert_eq!(matches[0]["key"], 1);
     assert_eq!(matches[1]["key"], 3);
 }
+
+#[cfg(feature = "dimedb")]
+#[tokio::test]
+async fn cluster_mode_transparent_forwarding_and_rpo_zero_failover() {
+    let parse_tool_json = |resp: &Value| -> Value {
+        let text = resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("expected MCP tool text content, got: {resp}"));
+        serde_json::from_str(text).expect("tool JSON")
+    };
+    let http_ports = [free_port(), free_port(), free_port()];
+    let raft_ports = [free_port(), free_port(), free_port()];
+    let dirs = [
+        TempDir::new().unwrap(),
+        TempDir::new().unwrap(),
+        TempDir::new().unwrap(),
+    ];
+
+    let mut guards: Vec<Option<ServerGuard>> = Vec::new();
+    for i in 0..3 {
+        let node_id = (i + 1) as u64;
+        fs::write(dirs[i].path().join("dimedb.toml"), DIME_SCHEMA).unwrap();
+        fs::write(dirs[i].path().join("wallet.wasm"), guest_wasm_bytes()).unwrap();
+        let mut peers_toml = String::new();
+        for j in 0..3 {
+            if i == j {
+                continue;
+            }
+            peers_toml.push_str(&format!(
+                "{{ id = {}, addr = \"127.0.0.1:{}\", url = \"http://127.0.0.1:{}\" }}, ",
+                j + 1,
+                raft_ports[j],
+                http_ports[j]
+            ));
+        }
+        let cfg = format!(
+            r#"
+[server]
+listen = "127.0.0.1:{http}"
+
+[mcp]
+path = "/mcp"
+name = "wallet-cluster-mcp"
+auth = "none"
+
+[dimedb]
+mode = "cluster"
+schema = "dimedb.toml"
+rules = "wallet.wasm"
+dir = "data/dimedb"
+
+[dimedb.cluster]
+node_id = {node_id}
+listen = "127.0.0.1:{raft}"
+auth_token = "test-cluster-secret"
+peers = [{peers_toml}]
+"#,
+            http = http_ports[i],
+            raft = raft_ports[i],
+        );
+        fs::write(dirs[i].path().join("unsworn.toml"), cfg).unwrap();
+
+        let child = Command::new(env!("CARGO_BIN_EXE_unsworn"))
+            .current_dir(dirs[i].path())
+            .args(["serve", "--no-build"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn unsworn cluster node");
+        guards.push(Some(ServerGuard(child)));
+    }
+
+    // Wait for all 3 HTTP servers to accept connections.
+    for port in http_ports {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "node on port {port} did not start"
+            );
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    }
+
+    let mcp_urls: Vec<String> = http_ports
+        .iter()
+        .map(|p| format!("http://127.0.0.1:{p}/mcp"))
+        .collect();
+
+    // 1. Create account via node 1 (automatically forwards to leader if node 1 is a follower).
+    let (status, r1) = post_mcp(
+        &mcp_urls[0],
+        "tools/call",
+        Some("dimedb_create_account"),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "dimedb_create_account",
+                "arguments": { "request_id": 1001, "account": 7, "balance": 200 }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "create failed: {r1}");
+    assert_eq!(parse_tool_json(&r1)["outcome"], "done");
+
+    // 2. Debit via node 2 (proves follower->leader forwarding works seamlessly).
+    let (status, r2) = post_mcp(
+        &mcp_urls[1],
+        "tools/call",
+        Some("dimedb_debit"),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "dimedb_debit",
+                "arguments": { "request_id": 1002, "account": 7, "amount": 50 }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "debit failed: {r2}");
+    let r2_json = parse_tool_json(&r2);
+    assert_eq!(r2_json["outcome"], "done");
+    assert_eq!(r2_json["reply"]["balance"], 150);
+
+    // 3. Kill node 1 abruptly (may be leader or follower) -> surviving 2-node quorum stays live!
+    guards[0].take();
+
+    // 4. Retry request_id=1002 on node 2 -> must return cached balance 150 (RPO=0, no double-debit!).
+    let (status, r3) = post_mcp(
+        &mcp_urls[1],
+        "tools/call",
+        Some("dimedb_debit"),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "dimedb_debit",
+                "arguments": { "request_id": 1002, "account": 7, "amount": 50 }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "retry after failover failed: {r3}");
+    let r3_json = parse_tool_json(&r3);
+    assert_eq!(r3_json["outcome"], "done");
+    assert_eq!(r3_json["reply"]["balance"], 150);
+
+    // 5. Commit a new debit on node 3 and read it back linearizably!
+    let (status, r4) = post_mcp(
+        &mcp_urls[2],
+        "tools/call",
+        Some("dimedb_debit"),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "dimedb_debit",
+                "arguments": { "request_id": 1003, "account": 7, "amount": 25 }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "new debit after failover failed: {r4}");
+    assert_eq!(parse_tool_json(&r4)["reply"]["balance"], 125);
+
+    let (status, g) = post_mcp(
+        &mcp_urls[2],
+        "tools/call",
+        Some("dimedb_get_accounts"),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "dimedb_get_accounts",
+                "arguments": { "key": 7 }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "get after failover failed: {g}");
+    let g_json = parse_tool_json(&g);
+    assert_eq!(g_json["found"], true);
+    assert_eq!(g_json["row"]["balance"], 125);
+}
+
+#[tokio::test]
+async fn dimedb_remote_mode_multi_url_failover() {
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use tokio::net::TcpListener as TokioTcpListener;
+
+    // Mock node 1: returns 503 (simulating a follower / unavailable node).
+    let listener1 = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port1 = listener1.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener1.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let svc = service_fn(|_req| async {
+                    Ok::<_, std::convert::Infallible>(
+                        http::Response::builder()
+                            .status(503)
+                            .header("content-type", "application/json")
+                            .body(Full::new(Bytes::from_static(br#"{"error":"not leader"}"#)))
+                            .unwrap(),
+                    )
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    // Mock node 2: healthy leader returning 200.
+    let listener2 = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port2 = listener2.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener2.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let svc = service_fn(|_req| async {
+                    Ok::<_, std::convert::Infallible>(
+                        http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .body(Full::new(Bytes::from_static(
+                                br#"{"outcome":"done","reply":{"kind":"Balance","balance":42}}"#,
+                            )))
+                            .unwrap(),
+                    )
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let http_port = free_port();
+    fs::write(tmp.path().join("dimedb.toml"), DIME_SCHEMA).unwrap();
+    fs::write(
+        tmp.path().join("unsworn.toml"),
+        format!(
+            r#"
+[server]
+listen = "127.0.0.1:{http_port}"
+
+[mcp]
+path = "/mcp"
+name = "wallet-remote-failover-mcp"
+auth = "none"
+
+[dimedb]
+mode = "remote"
+schema = "dimedb.toml"
+urls = ["http://127.0.0.1:{port1}", "http://127.0.0.1:{port2}"]
+"#
+        ),
+    )
+    .unwrap();
+
+    let child = Command::new(env!("CARGO_BIN_EXE_unsworn"))
+        .current_dir(tmp.path())
+        .args(["serve", "--no-build"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn unsworn remote failover server");
+    let _guard = ServerGuard(child);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if std::net::TcpStream::connect(("127.0.0.1", http_port)).is_ok() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "unsworn did not start");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let mcp_url = format!("http://127.0.0.1:{http_port}/mcp");
+    let (status, resp) = post_mcp(
+        &mcp_url,
+        "tools/call",
+        Some("dimedb_debit"),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "dimedb_debit",
+                "arguments": { "request_id": 77, "account": 1, "amount": 8 }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "remote multi-url failover failed: {resp}");
+    let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+    let val: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(val["outcome"], "done");
+    assert_eq!(val["reply"]["balance"], 42);
+}

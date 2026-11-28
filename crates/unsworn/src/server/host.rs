@@ -431,7 +431,10 @@ impl Host for ServerHost {
                 tokio::time::timeout_at(instant(deadline).into(), backend.dispatch(op, &input))
                     .await
                     .map_err(|_| CallError::Timeout)?
-                    .map_err(CallError::Handler)?;
+                    .map_err(|e| match e {
+                        crate::dimedb::DimeError::Unavailable(msg) => CallError::Unavailable(msg),
+                        crate::dimedb::DimeError::Client(msg) => CallError::Handler(msg),
+                    })?;
             self.in_handlers
                 .fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
             if request.phase == unsworn_proto::Phase::Handle {
