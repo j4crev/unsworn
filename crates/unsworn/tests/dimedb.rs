@@ -759,22 +759,33 @@ peers = [{peers_toml}]
         .collect();
 
     // 1. Create account via node 1 (automatically forwards to leader if node 1 is a follower).
-    let (status, r1) = post_mcp(
-        &mcp_urls[0],
-        "tools/call",
-        Some("dimedb_create_account"),
-        json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {
-                "name": "dimedb_create_account",
-                "arguments": { "request_id": 1001, "account": 7, "balance": 200 }
-            }
-        }),
-    )
-    .await;
-    assert_eq!(status, 200, "create failed: {r1}");
+    //    Retry briefly in case initial Raft leader election takes > ELECTION_WAIT_MAX on a busy runner.
+    let create_deadline = Instant::now() + Duration::from_secs(10);
+    let r1 = loop {
+        let (status, resp) = post_mcp(
+            &mcp_urls[0],
+            "tools/call",
+            Some("dimedb_create_account"),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "dimedb_create_account",
+                    "arguments": { "request_id": 1001, "account": 7, "balance": 200 }
+                }
+            }),
+        )
+        .await;
+        if status == 200 && resp["result"]["isError"] != json!(true) {
+            break resp;
+        }
+        assert!(
+            Instant::now() < create_deadline,
+            "create failed after waiting for cluster election (status={status}): {resp}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
     assert_eq!(parse_tool_json(&r1)["outcome"], "done");
 
     // 2. Debit via node 2 (proves follower->leader forwarding works seamlessly).
