@@ -813,22 +813,33 @@ peers = [{peers_toml}]
     guards[0].take();
 
     // 4. Retry request_id=1002 on node 2 -> must return cached balance 150 (RPO=0, no double-debit!).
-    let (status, r3) = post_mcp(
-        &mcp_urls[1],
-        "tools/call",
-        Some("dimedb_debit"),
-        json!({
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "tools/call",
-            "params": {
-                "name": "dimedb_debit",
-                "arguments": { "request_id": 1002, "account": 7, "amount": 50 }
-            }
-        }),
-    )
-    .await;
-    assert_eq!(status, 200, "retry after failover failed: {r3}");
+    //    Retry briefly in case node 1 was the leader and the surviving 2-node quorum is still electing a new leader.
+    let failover_deadline = Instant::now() + Duration::from_secs(10);
+    let r3 = loop {
+        let (status, resp) = post_mcp(
+            &mcp_urls[1],
+            "tools/call",
+            Some("dimedb_debit"),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "dimedb_debit",
+                    "arguments": { "request_id": 1002, "account": 7, "amount": 50 }
+                }
+            }),
+        )
+        .await;
+        if status == 200 && resp["result"]["isError"] != json!(true) {
+            break resp;
+        }
+        assert!(
+            Instant::now() < failover_deadline,
+            "retry after failover failed while waiting for new leader (status={status}): {resp}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
     let r3_json = parse_tool_json(&r3);
     assert_eq!(r3_json["outcome"], "done");
     assert_eq!(r3_json["reply"]["balance"], 150);
