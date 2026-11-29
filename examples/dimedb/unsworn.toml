@@ -1,0 +1,17 @@
+[server]
+listen = "127.0.0.1:8080"
+
+[dimedb]
+mode        = "embedded"
+schema      = "dimedb.toml"
+dir         = "data/wallet"
+expose_http = true
+# For non-loopback deployments, set http_token = "{env.DIMEDB_TOKEN}"
+
+[mcp]
+path = "/mcp"
+name = "wallet-mcp"
+auth = "none"
+
+[types]
+typescript = "src/unsworn.gen.ts"

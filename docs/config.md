@@ -1650,17 +1650,19 @@ MCP support is described in [`mcp.md`](mcp.md). In config it adds:
 ## Transactional state (`[dimedb]`)
 
 `[dimedb]` attaches a schema-driven [dimeDB](https://github.com/j4crev/dimedb)
-transactional store to an Unsworn project—either embedded in-process with
-sandboxed, hot-swappable WebAssembly rules (`mode = "embedded"`, the default) or
-forwarded to a remote dimeDB HTTP node (`mode = "remote"`, for multi-node,
-Lambda, or edge deploys).
+transactional store to an Unsworn project—embedded in-process (`mode = "embedded"`,
+the default), replicated across 3–5 nodes via embedded Raft (`mode = "cluster"`),
+or forwarded to remote Unsworn/dimeDB HTTP nodes (`mode = "remote"`, for Lambda,
+Vercel, Cloudflare, or Netlify).
 
 ```toml
 [dimedb]
-mode            = "embedded"                # "embedded" (default) | "remote"
+mode            = "embedded"                # "embedded" (default) | "cluster" | "remote"
 schema          = "dimedb.toml"             # path to dimedb.toml (relative to project root)
-dir             = "data/dimedb"             # embedded WAL/snapshot directory (default: "data/dimedb")
-rules           = "rules/wallet.wasm"       # compiled Wasm rules module (required for embedded)
+dir             = "data/dimedb"             # embedded/cluster WAL/snapshot directory (default: "data/dimedb")
+rules           = "rules/wallet.rs"         # optional: `.rs`, crate dir, or `.wasm` (omit when using presets / `[commands.rule]`)
+expose_http     = false                     # expose `/dimedb/*` HTTP endpoints for `mode = "remote"` clients (default: false)
+http_token      = "{env.DIMEDB_TOKEN}"      # Bearer token required on `/dimedb/*` when `expose_http = true`
 retry_window    = "10m"                     # optional UUIDv7 request_id retry window
 lookup_window   = "1h"                      # optional expired request_id lookup window
 prefix          = "dimedb"                  # prefix for ctx.call functions & MCP tools (default: "dimedb")
@@ -1709,15 +1711,19 @@ urls    = ["https://dime-1.internal:8080", "https://dime-2.internal:8080", "http
 headers = { Authorization = "Bearer {env.DIMEDB_TOKEN}" }
 ```
 
-- **Generated `ctx.call` functions:** Unsworn registers `<prefix>.<snake_command>`
-  for each command in `dimedb.toml`, `<prefix>.lookup`, and
-  `<prefix>.get.<table>` for each table. Every command requires a `request_id`
-  (UUIDv7 string or non-negative integer) for at-most-once execution.
-- **Hot-swapping rules:** On config reload, if `dir` and `schema` are unchanged
-  in `mode = "embedded"`, Unsworn hot-swaps the `.wasm` rules module in place
-  without restarting or reloading state.
-- **Schema constraints:** Table tags in `dimedb.toml` must be unique integers in
-  `1..=32`.
+- **Generated `ctx.call` functions & types:** Unsworn registers
+  `<prefix>.<snake_command>`, `<prefix>.lookup`, `<prefix>.get.<table>`,
+  `<prefix>.list.<table>`, and `<prefix>.find.<table>.by_<field>` with both
+  input and output JSON Schemas derived from `dimedb.toml` (so `unsworn gen`
+  types both arguments and responses in TypeScript, Python, Go, and Rust).
+  Every command requires a `request_id` (UUIDv7 string or non-negative integer)
+  for at-most-once execution.
+- **Hot-swapping rules:** On config reload, if `dir` and `schema` are unchanged,
+  Unsworn compiles (for `.rs` rules) and hot-swaps the `.wasm` rules in place
+  without restarting or reloading state—and in `mode = "cluster"`, replicates
+  the swap atomically through Raft.
+- **Schema constraints:** Table tags in `dimedb.toml` are optional (pinned in a
+  sibling `dimedb.lock`) and must be unique integers in `1..=255`.
 - **Security & limits:** Embedded mode defaults to bounded memory and disk
   limits (`max_rows`, `max_request_ids`, `disk_limit_mb`). Remote mode warns on
   non-loopback `http://` URLs, supports `{env.*}` secret headers, enforces the

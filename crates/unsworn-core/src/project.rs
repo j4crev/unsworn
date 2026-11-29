@@ -2052,17 +2052,20 @@ impl<'h> Compiler<'h> {
                         self.diags.push(
                             Diagnostic::error(
                                 format!("{loc}.rules"),
-                                format!("WebAssembly rules file \"{rules}\" not found"),
+                                format!("rules path \"{rules}\" not found"),
                             )
-                            .hint("compile your guest rules to wasm32-unknown-unknown"),
+                            .hint("point `rules` at a `.wasm` file, a single `.rs` file, or a Rust crate directory"),
                         );
                     } else {
                         self.files.push(rules.clone());
                     }
-                } else {
-                    self.diags.error(
-                        format!("{loc}.rules"),
-                        "embedded/cluster [dimedb] requires `rules` pointing to a compiled .wasm module",
+                } else if !schema.has_all_declarative_rules() {
+                    self.diags.push(
+                        Diagnostic::error(
+                            format!("{loc}.rules"),
+                            "embedded/cluster [dimedb] requires `rules` (`.rs` or `.wasm`) unless every command has a declarative `[commands.rule]` or `[app] preset`",
+                        )
+                        .hint("add `preset = \"ledger\"` or `[commands.rule]` in dimedb.toml, or set `rules = \"rules/wallet.rs\"`"),
                     );
                 }
                 if raw.mode == config::DimeDbMode::Cluster {
@@ -2188,6 +2191,10 @@ impl<'h> Compiler<'h> {
             Some(mb) => Some(mb.saturating_mul(1 << 20)),
             None => Some(DEFAULT_DISK_LIMIT_MB << 20),
         };
+        let http_token = raw
+            .http_token
+            .as_ref()
+            .map(|t| self.subst_secret(t, &format!("{loc}.http_token")));
         Some(Arc::new(crate::dimedb::DimeDbConfig {
             mode: raw.mode,
             schema_path: raw.schema.clone(),
@@ -2198,6 +2205,8 @@ impl<'h> Compiler<'h> {
             schema,
             dir: raw.dir.clone().unwrap_or_else(|| "data/dimedb".into()),
             rules_path: raw.rules.clone(),
+            expose_http: raw.expose_http,
+            http_token,
             url: url.map(|u| u.trim_end_matches('/').to_string()),
             urls,
             cluster: cluster_cfg,
@@ -2222,47 +2231,55 @@ impl<'h> Compiler<'h> {
         timeout: Duration,
         out: &mut BTreeMap<String, Arc<Function>>,
     ) {
-        let mut insert_fn = |name: String, op: String, input_schema: Value| {
-            let input = BodyRule::new(input_schema, true, self.schemas).ok();
-            out.entry(name.clone()).or_insert_with(|| {
-                Arc::new(Function {
-                    name,
-                    handler: crate::dimedb::handler_ref(&op),
-                    input,
-                    output: None,
-                    timeout,
-                })
-            });
-        };
+        let mut insert_fn =
+            |name: String, op: String, input_schema: Value, output_schema: Value| {
+                let input = BodyRule::new(input_schema, true, self.schemas).ok();
+                let output = BodyRule::new(output_schema, true, self.schemas).ok();
+                out.entry(name.clone()).or_insert_with(|| {
+                    Arc::new(Function {
+                        name,
+                        handler: crate::dimedb::handler_ref(&op),
+                        input,
+                        output,
+                        timeout,
+                    })
+                });
+            };
+        let cmd_out = crate::dimedb::command_output_schema(&dime.schema);
         for cmd in &dime.schema.commands {
             let fn_name = format!("{}.{}", dime.prefix, crate::dimedb::to_snake(&cmd.name));
             insert_fn(
                 fn_name,
                 format!("cmd:{}", cmd.name),
                 crate::dimedb::command_input_schema(cmd),
+                cmd_out.clone(),
             );
         }
         insert_fn(
             format!("{}.lookup", dime.prefix),
             "lookup".into(),
             crate::dimedb::lookup_input_schema(),
+            crate::dimedb::lookup_output_schema(&dime.schema),
         );
         for table in &dime.schema.tables {
             insert_fn(
                 format!("{}.get.{}", dime.prefix, table.name),
                 format!("get:{}", table.name),
                 crate::dimedb::get_input_schema(table),
+                crate::dimedb::get_output_schema(table),
             );
             insert_fn(
                 format!("{}.list.{}", dime.prefix, table.name),
                 format!("list:{}", table.name),
                 crate::dimedb::list_input_schema(table),
+                crate::dimedb::list_output_schema(table),
             );
             for idx in table.resolved_indexes() {
                 insert_fn(
                     format!("{}.find.{}.by_{}", dime.prefix, table.name, idx.field),
                     format!("find:{}:{}", table.name, idx.field),
                     crate::dimedb::find_input_schema(&idx),
+                    crate::dimedb::find_output_schema(table),
                 );
             }
         }
@@ -2275,56 +2292,61 @@ impl<'h> Compiler<'h> {
         endpoint: (String, Layer),
         drafts: &mut Vec<Draft>,
     ) {
-        let mut add_tool =
-            |name: String, desc: String, op: String, input: Value, read_only: bool| {
-                if pending.tools.iter().any(|t| t.name == name) {
-                    return;
-                }
-                let input_rule = BodyRule::new(input.clone(), true, self.schemas).ok();
-                let annotations = if read_only {
-                    Some(serde_json::json!({ "readOnlyHint": true, "idempotentHint": true }))
-                } else {
-                    Some(serde_json::json!({ "idempotentHint": true }))
-                };
-                drafts.push(Draft {
-                    methods: Some(vec!["POST".into()]),
-                    path: format!("mcp:{name}"),
-                    host: None,
-                    action: Action::Handler(crate::dimedb::handler_ref(&op)),
-                    source: Source::McpTool {
-                        file: self.config_file.clone(),
-                        line: None,
-                        index: pending.tools.len() + 1,
-                        name: name.clone(),
-                    },
-                    own: Layer::default(),
-                    inherit: vec![endpoint.clone()],
-                    validation: RawValidation {
-                        body: Some((input.clone(), true)),
-                        response: None,
-                        ..Default::default()
-                    },
-                    openapi_layer: None,
-                    op: None,
-                    mcp: None,
-                    shadow: None,
-                    invalidates: None,
-                });
-                pending.tools.push(McpTool {
-                    name,
-                    title: None,
-                    description: Some(desc),
-                    input_schema: input,
-                    output_schema: None,
-                    annotations,
-                    param_headers: Vec::new(),
-                    route: 0,
-                    own: Layer::default(),
-                    input_rule,
-                    binding: None,
-                });
+        let mut add_tool = |name: String,
+                            desc: String,
+                            op: String,
+                            input: Value,
+                            output: Value,
+                            read_only: bool| {
+            if pending.tools.iter().any(|t| t.name == name) {
+                return;
+            }
+            let input_rule = BodyRule::new(input.clone(), true, self.schemas).ok();
+            let annotations = if read_only {
+                Some(serde_json::json!({ "readOnlyHint": true, "idempotentHint": true }))
+            } else {
+                Some(serde_json::json!({ "idempotentHint": true }))
             };
+            drafts.push(Draft {
+                methods: Some(vec!["POST".into()]),
+                path: format!("mcp:{name}"),
+                host: None,
+                action: Action::Handler(crate::dimedb::handler_ref(&op)),
+                source: Source::McpTool {
+                    file: self.config_file.clone(),
+                    line: None,
+                    index: pending.tools.len() + 1,
+                    name: name.clone(),
+                },
+                own: Layer::default(),
+                inherit: vec![endpoint.clone()],
+                validation: RawValidation {
+                    body: Some((input.clone(), true)),
+                    response: None,
+                    ..Default::default()
+                },
+                openapi_layer: None,
+                op: None,
+                mcp: None,
+                shadow: None,
+                invalidates: None,
+            });
+            pending.tools.push(McpTool {
+                name,
+                title: None,
+                description: Some(desc),
+                input_schema: input,
+                output_schema: Some(output),
+                annotations,
+                param_headers: Vec::new(),
+                route: 0,
+                own: Layer::default(),
+                input_rule,
+                binding: None,
+            });
+        };
 
+        let cmd_out = crate::dimedb::command_output_schema(&dime.schema);
         for cmd in &dime.schema.commands {
             if let Some(allowed) = &dime.mcp_commands
                 && !allowed.iter().any(|n| n == &cmd.name)
@@ -2341,6 +2363,7 @@ impl<'h> Compiler<'h> {
                 desc,
                 format!("cmd:{}", cmd.name),
                 crate::dimedb::command_input_schema(cmd),
+                cmd_out.clone(),
                 false,
             );
         }
@@ -2350,6 +2373,7 @@ impl<'h> Compiler<'h> {
                 "Look up what became of a previous dimeDB `request_id` (applied, not_applied, or unknown).".into(),
                 "lookup".into(),
                 crate::dimedb::lookup_input_schema(),
+                crate::dimedb::lookup_output_schema(&dime.schema),
                 true,
             );
         }
@@ -2367,6 +2391,7 @@ impl<'h> Compiler<'h> {
                 ),
                 format!("get:{}", table.name),
                 crate::dimedb::get_input_schema(table),
+                crate::dimedb::get_output_schema(table),
                 true,
             );
             add_tool(
@@ -2377,6 +2402,7 @@ impl<'h> Compiler<'h> {
                 ),
                 format!("list:{}", table.name),
                 crate::dimedb::list_input_schema(table),
+                crate::dimedb::list_output_schema(table),
                 true,
             );
             for idx in table.resolved_indexes() {
@@ -2388,6 +2414,7 @@ impl<'h> Compiler<'h> {
                     ),
                     format!("find:{}:{}", table.name, idx.field),
                     crate::dimedb::find_input_schema(&idx),
+                    crate::dimedb::find_output_schema(table),
                     true,
                 );
             }

@@ -1,10 +1,12 @@
 # Transactional state (`[dimedb]`)
 
 Unsworn can attach a schema-driven [dimeDB](https://github.com/j4crev/dimedb)
-transactional store directly to your project. Business rules run in a sandboxed
-WebAssembly module, every mutation is at-most-once via `request_id`, and
-Unsworn exposes your commands and tables as `ctx.call` functions and (optionally)
-MCP tools—with no separate database driver or SDK boilerplate in your handlers.
+transactional store directly to your project. Business rules can be declared
+directly in `dimedb.toml` (presets or `[commands.rule]`—zero Rust/Wasm needed)
+or written as a single `.rs` file / `.wasm` module. Every mutation is
+at-most-once via `request_id`, and Unsworn exposes your commands and tables as
+typed `ctx.call` functions and (optionally) MCP tools—with no separate database
+driver or SDK boilerplate in your handlers.
 
 For the full list of configuration keys, see
 [config.md#transactional-state-dimedb](config.md#transactional-state-dimedb).
@@ -25,11 +27,24 @@ Choose the mode that matches how you deploy Unsworn:
 [dimedb]
 mode          = "embedded"
 schema        = "dimedb.toml"
-rules         = "rules/wallet.wasm"
+# Optional: omit `rules` when `dimedb.toml` uses a built-in `preset` or
+# declarative `[commands.rule]` blocks. Or point `rules` at a single `.rs`
+# file (auto-compiled to Wasm), a Rust crate dir, or a pre-built `.wasm`.
+rules         = "rules/wallet.rs"
 dir           = "data/dimedb"
+expose_http   = true                       # optional: serve `/dimedb/*` for remote Unsworn nodes
+http_token    = "{env.DIMEDB_TOKEN}"       # Bearer token for `/dimedb/*`
 retry_window  = "10m"
 lookup_window = "1h"
 ```
+
+### Rules: three tiers (zero-toolchain → single-file Rust → Wasm)
+
+1. **Built-in presets (`preset = "ledger"` or `"holds"`):** Declare `[app] preset = "ledger"` in `dimedb.toml` and omit `rules` entirely—no `rustc` or `.wasm` needed.
+2. **Declarative `[commands.rule]` blocks in `dimedb.toml`:** Express `load` (`get` / `count`), `require`, `put`, `delete`, and `reply` directly in TOML with checked arithmetic and `now_ms`. Can be combined with presets.
+3. **Single-file `.rs` or `.wasm` fallback:** Set `rules = "rules/wallet.rs"` (Unsworn auto-generates bindings, compiles to `wasm32-unknown-unknown` under `.unsworn/`, and hot-swaps on save) or `rules = "rules/wallet.wasm"` for a pre-built module. Commands with `[commands.rule]` still run natively while remaining commands fall back to Wasm.
+
+See [`examples/dimedb`](../examples/dimedb/README.md) for a complete runnable project.
 
 ### Embedded Raft cluster (`mode = "cluster"`)
 
@@ -69,7 +84,9 @@ peers = [
 ### Remote (`mode = "remote"`)
 
 Use `url` for a single remote node or `urls` for automatic multi-node failover
-(for example, in front of a dimeDB cluster or from serverless/edge targets):
+(for example, from Lambda/Cloudflare/Vercel talking to stateful Unsworn nodes
+running `mode = "embedded"` or `"cluster"` with `expose_http = true` and
+`http_token = "{env.DIMEDB_TOKEN}"`):
 
 ```toml
 [dimedb]
@@ -126,9 +143,10 @@ mcp_lookup   = true
   `dimedb.toml` are optional—dimeDB pins assigned tags in a sibling
   `dimedb.lock` file (commit it alongside `dimedb.toml`). Table tags must be
   unique integers.
-- **Generating a Wasm rules SDK:** Use `dimedb gen dimedb.toml --lang wasm-rust`
-  from `dimedb-cli` to generate typed guest bindings for your `.wasm` rules
-  module.
+- **Single-file Rust rules vs. `dimedb-cli`:** Pointing `rules = "rules/wallet.rs"`
+  automatically generates guest bindings and compiles to `wasm32-unknown-unknown`
+  under `.unsworn/dimedb-rules/`. If you prefer maintaining a standalone rules
+  crate, you can also run `dimedb gen dimedb.toml --lang wasm-rust` via `dimedb-cli`.
 - **Zero-restart rule hot-swap:** On config reload, if `dir` and `schema` are
   unchanged, Unsworn compiles and hot-swaps the updated `.wasm` rules in place
   without restarting or reloading state—and in `mode = "cluster"`, replicates

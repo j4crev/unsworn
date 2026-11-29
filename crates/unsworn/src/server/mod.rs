@@ -503,6 +503,17 @@ async fn serve_connection<I>(
                         return Ok::<_, std::convert::Infallible>(resp);
                     }
                 }
+                if method == http::Method::POST
+                    && let Some(op) = crate::dimedb::parse_http_path(req.uri().path())
+                {
+                    let generation = shared.generation.load();
+                    if let Some(backend) = &generation.dimedb
+                        && backend.exposes_http()
+                    {
+                        let resp = handle_dimedb_http(backend, req, &op).await;
+                        return Ok::<_, std::convert::Infallible>(resp);
+                    }
+                }
                 let resp = host::handle(shared, req, peer, is_tls).await;
                 let resp = if options.compression {
                     compress::maybe_compress(&method, accept.as_ref(), resp)
@@ -551,6 +562,40 @@ async fn handle_cluster_forward(
         return json_status(400, serde_json::json!({ "error": "invalid JSON" }));
     };
     match backend.dispatch_local(op, &input).await {
+        Ok((status, val)) => json_status(status, val),
+        Err(crate::dimedb::DimeError::Unavailable(msg)) => {
+            json_status(503, serde_json::json!({ "error": msg }))
+        }
+        Err(crate::dimedb::DimeError::Client(msg)) => {
+            json_status(400, serde_json::json!({ "error": msg }))
+        }
+    }
+}
+
+async fn handle_dimedb_http(
+    backend: &DimeBackend,
+    req: Request<Incoming>,
+    op: &str,
+) -> Response<Body> {
+    use http_body_util::{BodyExt, Limited};
+
+    let auth = req
+        .headers()
+        .get(http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    if !backend.verify_http_token(auth) {
+        return json_status(401, serde_json::json!({ "error": "unauthorized" }));
+    }
+    let Ok(collected) = Limited::new(req.into_body(), 4 * 1024 * 1024)
+        .collect()
+        .await
+    else {
+        return json_status(400, serde_json::json!({ "error": "invalid body" }));
+    };
+    let Ok(input) = serde_json::from_slice::<serde_json::Value>(&collected.to_bytes()) else {
+        return json_status(400, serde_json::json!({ "error": "invalid JSON" }));
+    };
+    match backend.dispatch(op, &input).await {
         Ok((status, val)) => json_status(status, val),
         Err(crate::dimedb::DimeError::Unavailable(msg)) => {
             json_status(503, serde_json::json!({ "error": msg }))
@@ -681,6 +726,7 @@ fn worth_a_reload(
     path: &std::path::Path,
     root: &std::path::Path,
     generated: &[unsworn_core::project::Generated],
+    dimedb: Option<&unsworn_core::dimedb::DimeDbConfig>,
 ) -> bool {
     const IGNORED: [&str; 6] = [
         "node_modules",
@@ -693,7 +739,17 @@ fn worth_a_reload(
     let skipped = path
         .components()
         .any(|c| IGNORED.contains(&c.as_os_str().to_string_lossy().as_ref()));
-    !skipped && !generated.iter().any(|g| root.join(&g.file) == path)
+    if skipped || generated.iter().any(|g| root.join(&g.file) == path) {
+        return false;
+    }
+    if let Some(dime) = dimedb {
+        let data_dir = root.join(&dime.dir);
+        let lock_file = root.join(&dime.lock_path);
+        if path.starts_with(&data_dir) || path == lock_file {
+            return false;
+        }
+    }
+    true
 }
 
 /// Dev mode: reload when project files change.
@@ -709,10 +765,14 @@ fn spawn_watcher(shared: Arc<Shared>, config: String) {
                 return;
             }
             let generation = watched.generation.load();
-            let relevant = event
-                .paths
-                .iter()
-                .any(|p| worth_a_reload(p, &watched.root, &generation.project.generated));
+            let relevant = event.paths.iter().any(|p| {
+                worth_a_reload(
+                    p,
+                    &watched.root,
+                    &generation.project.generated,
+                    generation.project.dimedb.as_deref(),
+                )
+            });
             if relevant {
                 let _ = tx.send(());
             }
@@ -840,33 +900,39 @@ mod tests {
         assert!(worth_a_reload(
             Path::new("/app/src/users.ts"),
             root,
-            &generated
+            &generated,
+            None,
         ));
         assert!(worth_a_reload(
             Path::new("/app/unsworn.toml"),
             root,
-            &generated
+            &generated,
+            None,
         ));
         assert!(!worth_a_reload(
             Path::new("/app/src/unsworn.gen.ts"),
             root,
-            &generated
+            &generated,
+            None,
         ));
         assert!(!worth_a_reload(
             Path::new("/app/node_modules/x/index.js"),
             root,
-            &generated
+            &generated,
+            None,
         ));
         assert!(!worth_a_reload(
             Path::new("/app/.unsworn/go-worker"),
             root,
-            &generated
+            &generated,
+            None,
         ));
         // The same name somewhere else is an ordinary file.
         assert!(worth_a_reload(
             Path::new("/app/other/unsworn.gen.ts"),
             root,
-            &generated
+            &generated,
+            None,
         ));
     }
 }

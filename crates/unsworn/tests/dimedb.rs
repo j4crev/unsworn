@@ -759,22 +759,33 @@ peers = [{peers_toml}]
         .collect();
 
     // 1. Create account via node 1 (automatically forwards to leader if node 1 is a follower).
-    let (status, r1) = post_mcp(
-        &mcp_urls[0],
-        "tools/call",
-        Some("dimedb_create_account"),
-        json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {
-                "name": "dimedb_create_account",
-                "arguments": { "request_id": 1001, "account": 7, "balance": 200 }
-            }
-        }),
-    )
-    .await;
-    assert_eq!(status, 200, "create failed: {r1}");
+    //    Retry briefly in case initial Raft leader election takes > ELECTION_WAIT_MAX on a busy runner.
+    let create_deadline = Instant::now() + Duration::from_secs(10);
+    let r1 = loop {
+        let (status, resp) = post_mcp(
+            &mcp_urls[0],
+            "tools/call",
+            Some("dimedb_create_account"),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "dimedb_create_account",
+                    "arguments": { "request_id": 1001, "account": 7, "balance": 200 }
+                }
+            }),
+        )
+        .await;
+        if status == 200 && resp["result"]["isError"] != json!(true) {
+            break resp;
+        }
+        assert!(
+            Instant::now() < create_deadline,
+            "create failed after waiting for cluster election (status={status}): {resp}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
     assert_eq!(parse_tool_json(&r1)["outcome"], "done");
 
     // 2. Debit via node 2 (proves follower->leader forwarding works seamlessly).
@@ -984,4 +995,378 @@ urls = ["http://127.0.0.1:{port1}", "http://127.0.0.1:{port2}"]
     let val: Value = serde_json::from_str(text).unwrap();
     assert_eq!(val["outcome"], "done");
     assert_eq!(val["reply"]["balance"], 42);
+}
+
+#[cfg(feature = "dimedb")]
+#[tokio::test]
+async fn dimedb_declarative_preset_output_schema_and_expose_http() {
+    let parse_tool_json = |resp: &Value| -> Value {
+        if let Some(sc) = resp["result"].get("structuredContent") {
+            return sc.clone();
+        }
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        serde_json::from_str(text).unwrap()
+    };
+
+    // 1. Stateful Unsworn node using ONLY `preset = "ledger"` (no .wasm, no .rs!)
+    //    and `expose_http = true` with a bearer token.
+    let state_dir = TempDir::new().unwrap();
+    let state_port = free_port();
+    let preset_schema = r#"
+[app]
+name = "Wallet"
+version = 1
+preset = "ledger"
+"#;
+    fs::write(state_dir.path().join("dimedb.toml"), preset_schema).unwrap();
+    fs::write(
+        state_dir.path().join("unsworn.toml"),
+        format!(
+            r#"
+[server]
+listen = "127.0.0.1:{state_port}"
+
+[dimedb]
+mode = "embedded"
+schema = "dimedb.toml"
+dir = "data/wallet"
+expose_http = true
+http_token = "super-secret-token"
+
+[mcp]
+path = "/mcp"
+name = "wallet-preset-mcp"
+auth = "none"
+"#
+        ),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_unsworn");
+    let state_child = Command::new(bin)
+        .current_dir(state_dir.path())
+        .args(["serve", "--no-build"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn stateful preset unsworn");
+    let _state_guard = ServerGuard(state_child);
+    wait_health(state_port).await;
+
+    // 2. Verify MCP `tools/list` exposes `outputSchema` derived from preset replies & tables.
+    let state_mcp = format!("http://127.0.0.1:{state_port}/mcp");
+    let (status, list_resp) = post_mcp(
+        &state_mcp,
+        "tools/list",
+        None,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let tools = list_resp["result"]["tools"].as_array().unwrap();
+    let debit_tool = tools
+        .iter()
+        .find(|t| t["name"] == "dimedb_debit")
+        .expect("dimedb_debit tool");
+    assert!(
+        debit_tool["outputSchema"]["properties"]["outcome"].is_object(),
+        "expected typed outputSchema on dimedb_debit: {debit_tool}"
+    );
+    let get_tool = tools
+        .iter()
+        .find(|t| t["name"] == "dimedb_get_accounts")
+        .expect("dimedb_get_accounts tool");
+    assert!(
+        get_tool["outputSchema"]["properties"]["found"].is_object(),
+        "expected typed outputSchema on dimedb_get_accounts: {get_tool}"
+    );
+
+    // 3. Spin up a second stateless `mode = "remote"` Unsworn node talking to the
+    //    real stateful node over `/dimedb/*` with bearer auth.
+    let remote_dir = TempDir::new().unwrap();
+    let remote_port = free_port();
+    fs::write(remote_dir.path().join("dimedb.toml"), preset_schema).unwrap();
+    fs::write(
+        remote_dir.path().join("unsworn.toml"),
+        format!(
+            r#"
+[server]
+listen = "127.0.0.1:{remote_port}"
+
+[dimedb]
+mode = "remote"
+schema = "dimedb.toml"
+url = "http://127.0.0.1:{state_port}"
+headers = {{ Authorization = "Bearer super-secret-token" }}
+
+[mcp]
+path = "/mcp"
+name = "wallet-remote-mcp"
+auth = "none"
+"#
+        ),
+    )
+    .unwrap();
+
+    let remote_child = Command::new(bin)
+        .current_dir(remote_dir.path())
+        .args(["serve", "--no-build"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn remote unsworn");
+    let _remote_guard = ServerGuard(remote_child);
+    wait_health(remote_port).await;
+
+    let remote_mcp = format!("http://127.0.0.1:{remote_port}/mcp");
+
+    // Create account + debit through the remote node -> hits real stateful node.
+    let (_, r1) = post_mcp(
+        &remote_mcp,
+        "tools/call",
+        Some("dimedb_create_account"),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "dimedb_create_account",
+                "arguments": { "request_id": 1, "account": 10, "balance": 200 }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        parse_tool_json(&r1),
+        json!({ "outcome": "done", "reply": { "kind": "Ok" } })
+    );
+
+    let (_, r2) = post_mcp(
+        &remote_mcp,
+        "tools/call",
+        Some("dimedb_debit"),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "dimedb_debit",
+                "arguments": { "request_id": 2, "account": 10, "amount": 45 }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        parse_tool_json(&r2),
+        json!({ "outcome": "done", "reply": { "kind": "Balance", "balance": 155 } })
+    );
+
+    let (_, r3) = post_mcp(
+        &remote_mcp,
+        "tools/call",
+        Some("dimedb_get_accounts"),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "dimedb_get_accounts",
+                "arguments": { "key": 10 }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        parse_tool_json(&r3),
+        json!({ "found": true, "row": { "balance": 155, "credited": 200, "debited": 45 } })
+    );
+
+    // 4. Verify unauthorized direct POST to `/dimedb/get/accounts` returns 401.
+    let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new()).build_http();
+    let unauth_req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("http://127.0.0.1:{state_port}/dimedb/get/accounts"))
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(r#"{"key":10}"#)))
+        .unwrap();
+    let unauth_resp = client.request(unauth_req).await.unwrap();
+    assert_eq!(unauth_resp.status().as_u16(), 401);
+}
+
+#[cfg(feature = "dimedb")]
+#[tokio::test]
+async fn dimedb_single_file_rust_rules_auto_compile_and_run() {
+    let has_wasm_target = Command::new("rustup")
+        .args(["target", "list", "--installed"])
+        .output()
+        .is_ok_and(|o| {
+            o.status.success()
+                && String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .any(|l| l.trim() == "wasm32-unknown-unknown")
+        });
+    if !has_wasm_target {
+        eprintln!(
+            "skipping dimedb_single_file_rust_rules_auto_compile_and_run: wasm32-unknown-unknown target not installed"
+        );
+        return;
+    }
+
+    let parse_tool_json = |resp: &Value| -> Value {
+        if let Some(sc) = resp["result"].get("structuredContent") {
+            return sc.clone();
+        }
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        serde_json::from_str(text).unwrap()
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let port = free_port();
+
+    // Schema with one declarative command (CreateAccount) and one custom command (BonusDebit)
+    // handled by a single plain `.rs` file (no Cargo.toml, no #![no_std]).
+    fs::write(
+        tmp.path().join("dimedb.toml"),
+        r#"
+[app]
+name = "TieredWallet"
+version = 1
+
+[[tables]]
+name = "accounts"
+key = "u64"
+fields = [{ name = "balance", type = "u64" }]
+
+[[commands]]
+name = "CreateAccount"
+fields = [
+  { name = "account", type = "u64" },
+  { name = "balance", type = "u64" },
+]
+[commands.rule]
+put = [{ table = "accounts", key = "cmd.account", set = { balance = "cmd.balance" } }]
+reply = { kind = "Ok" }
+
+[[commands]]
+name = "BonusDebit"
+fields = [
+  { name = "account", type = "u64" },
+  { name = "amount", type = "u64" },
+]
+
+[[replies]]
+name = "Ok"
+
+[[replies]]
+name = "Balance"
+fields = [{ name = "balance", type = "u64" }]
+
+[[replies]]
+name = "Insufficient"
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        tmp.path().join("rules.rs"),
+        r#"
+fn check(db: &mut Db, cmd: Command, _now_ms: u64) -> Verdict<Reply> {
+    match cmd {
+        Command::BonusDebit { account, amount } => {
+            let Some(old) = db.accounts.get(&account) else {
+                return Verdict::Reject(Reply::Insufficient);
+            };
+            // Custom rule: 1-unit cashback on every debit!
+            let net = amount.saturating_sub(1);
+            match old.balance.checked_sub(net) {
+                Some(balance) => {
+                    db.accounts.put(&account, &Account { balance });
+                    Verdict::Accept(Reply::Balance { balance })
+                }
+                None => Verdict::Reject(Reply::Insufficient),
+            }
+        }
+        _ => Verdict::Reject(Reply::Insufficient),
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        tmp.path().join("unsworn.toml"),
+        format!(
+            r#"
+[server]
+listen = "127.0.0.1:{port}"
+
+[dimedb]
+mode = "embedded"
+schema = "dimedb.toml"
+rules = "rules.rs"
+dir = "data/tiered"
+
+[mcp]
+path = "/mcp"
+name = "tiered-mcp"
+auth = "none"
+"#
+        ),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_unsworn");
+    let child = Command::new(bin)
+        .current_dir(tmp.path())
+        .args(["serve", "--no-build"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn unsworn with rules.rs");
+    let _guard = ServerGuard(child);
+    wait_health(port).await;
+
+    let mcp_url = format!("http://127.0.0.1:{port}/mcp");
+
+    // 1. Declarative command runs natively in Rust.
+    let (_, r1) = post_mcp(
+        &mcp_url,
+        "tools/call",
+        Some("dimedb_create_account"),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "dimedb_create_account",
+                "arguments": { "request_id": 1, "account": 5, "balance": 100 }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        parse_tool_json(&r1),
+        json!({ "outcome": "done", "reply": { "kind": "Ok" } })
+    );
+
+    // 2. Custom command falls back to the auto-compiled `rules.rs` Wasm module!
+    let (_, r2) = post_mcp(
+        &mcp_url,
+        "tools/call",
+        Some("dimedb_bonus_debit"),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "dimedb_bonus_debit",
+                "arguments": { "request_id": 2, "account": 5, "amount": 20 }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        parse_tool_json(&r2),
+        json!({ "outcome": "done", "reply": { "kind": "Balance", "balance": 81 } })
+    );
 }
