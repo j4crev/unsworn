@@ -2292,60 +2292,59 @@ impl<'h> Compiler<'h> {
         endpoint: (String, Layer),
         drafts: &mut Vec<Draft>,
     ) {
-        let mut add_tool =
-            |name: String,
-             desc: String,
-             op: String,
-             input: Value,
-             output: Value,
-             read_only: bool| {
-                if pending.tools.iter().any(|t| t.name == name) {
-                    return;
-                }
-                let input_rule = BodyRule::new(input.clone(), true, self.schemas).ok();
-                let annotations = if read_only {
-                    Some(serde_json::json!({ "readOnlyHint": true, "idempotentHint": true }))
-                } else {
-                    Some(serde_json::json!({ "idempotentHint": true }))
-                };
-                drafts.push(Draft {
-                    methods: Some(vec!["POST".into()]),
-                    path: format!("mcp:{name}"),
-                    host: None,
-                    action: Action::Handler(crate::dimedb::handler_ref(&op)),
-                    source: Source::McpTool {
-                        file: self.config_file.clone(),
-                        line: None,
-                        index: pending.tools.len() + 1,
-                        name: name.clone(),
-                    },
-                    own: Layer::default(),
-                    inherit: vec![endpoint.clone()],
-                    validation: RawValidation {
-                        body: Some((input.clone(), true)),
-                        response: None,
-                        ..Default::default()
-                    },
-                    openapi_layer: None,
-                    op: None,
-                    mcp: None,
-                    shadow: None,
-                    invalidates: None,
-                });
-                pending.tools.push(McpTool {
-                    name,
-                    title: None,
-                    description: Some(desc),
-                    input_schema: input,
-                    output_schema: Some(output),
-                    annotations,
-                    param_headers: Vec::new(),
-                    route: 0,
-                    own: Layer::default(),
-                    input_rule,
-                    binding: None,
-                });
+        let mut add_tool = |name: String,
+                            desc: String,
+                            op: String,
+                            input: Value,
+                            output: Value,
+                            read_only: bool| {
+            if pending.tools.iter().any(|t| t.name == name) {
+                return;
+            }
+            let input_rule = BodyRule::new(input.clone(), true, self.schemas).ok();
+            let annotations = if read_only {
+                Some(serde_json::json!({ "readOnlyHint": true, "idempotentHint": true }))
+            } else {
+                Some(serde_json::json!({ "idempotentHint": true }))
             };
+            drafts.push(Draft {
+                methods: Some(vec!["POST".into()]),
+                path: format!("mcp:{name}"),
+                host: None,
+                action: Action::Handler(crate::dimedb::handler_ref(&op)),
+                source: Source::McpTool {
+                    file: self.config_file.clone(),
+                    line: None,
+                    index: pending.tools.len() + 1,
+                    name: name.clone(),
+                },
+                own: Layer::default(),
+                inherit: vec![endpoint.clone()],
+                validation: RawValidation {
+                    body: Some((input.clone(), true)),
+                    response: None,
+                    ..Default::default()
+                },
+                openapi_layer: None,
+                op: None,
+                mcp: None,
+                shadow: None,
+                invalidates: None,
+            });
+            pending.tools.push(McpTool {
+                name,
+                title: None,
+                description: Some(desc),
+                input_schema: input,
+                output_schema: Some(output),
+                annotations,
+                param_headers: Vec::new(),
+                route: 0,
+                own: Layer::default(),
+                input_rule,
+                binding: None,
+            });
+        };
 
         let cmd_out = crate::dimedb::command_output_schema(&dime.schema);
         for cmd in &dime.schema.commands {

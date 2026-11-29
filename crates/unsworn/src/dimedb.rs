@@ -186,7 +186,11 @@ panic = "abort"
             .map_err(|e| format!("can't write {}: {e}", gen_path.display()))?;
     }
 
-    let escaped = abs_rs.display().to_string().replace('\\', "\\\\").replace('"', "\\\"");
+    let escaped = abs_rs
+        .display()
+        .to_string()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
     let lib_rs = format!(
         "pub mod generated;\nuse generated::*;\ninclude!(\"{escaped}\");\nexport_rules!(check);\n"
     );

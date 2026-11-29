@@ -900,33 +900,39 @@ mod tests {
         assert!(worth_a_reload(
             Path::new("/app/src/users.ts"),
             root,
-            &generated
+            &generated,
+            None,
         ));
         assert!(worth_a_reload(
             Path::new("/app/unsworn.toml"),
             root,
-            &generated
+            &generated,
+            None,
         ));
         assert!(!worth_a_reload(
             Path::new("/app/src/unsworn.gen.ts"),
             root,
-            &generated
+            &generated,
+            None,
         ));
         assert!(!worth_a_reload(
             Path::new("/app/node_modules/x/index.js"),
             root,
-            &generated
+            &generated,
+            None,
         ));
         assert!(!worth_a_reload(
             Path::new("/app/.unsworn/go-worker"),
             root,
-            &generated
+            &generated,
+            None,
         ));
         // The same name somewhere else is an ordinary file.
         assert!(worth_a_reload(
             Path::new("/app/other/unsworn.gen.ts"),
             root,
-            &generated
+            &generated,
+            None,
         ));
     }
 }
