@@ -1185,6 +1185,22 @@ auth = "none"
 #[cfg(feature = "dimedb")]
 #[tokio::test]
 async fn dimedb_single_file_rust_rules_auto_compile_and_run() {
+    let has_wasm_target = Command::new("rustup")
+        .args(["target", "list", "--installed"])
+        .output()
+        .is_ok_and(|o| {
+            o.status.success()
+                && String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .any(|l| l.trim() == "wasm32-unknown-unknown")
+        });
+    if !has_wasm_target {
+        eprintln!(
+            "skipping dimedb_single_file_rust_rules_auto_compile_and_run: wasm32-unknown-unknown target not installed"
+        );
+        return;
+    }
+
     let parse_tool_json = |resp: &Value| -> Value {
         if let Some(sc) = resp["result"].get("structuredContent") {
             return sc.clone();
