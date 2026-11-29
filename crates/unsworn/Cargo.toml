@@ -1,7 +1,7 @@
 [package]
 name = "unsworn"
 description = "The Unsworn binary: a sealed, config-driven API router with handlers in any language."
-version.workspace = true
+version = "0.12.1"
 edition.workspace = true
 repository.workspace = true
 license.workspace = true
