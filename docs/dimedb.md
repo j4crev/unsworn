@@ -1,10 +1,12 @@
 # Transactional state (`[dimedb]`)
 
 Unsworn can attach a schema-driven [dimeDB](https://github.com/j4crev/dimedb)
-transactional store directly to your project. Business rules run in a sandboxed
-WebAssembly module, every mutation is at-most-once via `request_id`, and
-Unsworn exposes your commands and tables as `ctx.call` functions and (optionally)
-MCP tools—with no separate database driver or SDK boilerplate in your handlers.
+transactional store directly to your project. Business rules can be declared
+directly in `dimedb.toml` (presets or `[commands.rule]`—zero Rust/Wasm needed)
+or written as a single `.rs` file / `.wasm` module. Every mutation is
+at-most-once via `request_id`, and Unsworn exposes your commands and tables as
+typed `ctx.call` functions and (optionally) MCP tools—with no separate database
+driver or SDK boilerplate in your handlers.
 
 For the full list of configuration keys, see
 [config.md#transactional-state-dimedb](config.md#transactional-state-dimedb).
@@ -82,7 +84,9 @@ peers = [
 ### Remote (`mode = "remote"`)
 
 Use `url` for a single remote node or `urls` for automatic multi-node failover
-(for example, in front of a dimeDB cluster or from serverless/edge targets):
+(for example, from Lambda/Cloudflare/Vercel talking to stateful Unsworn nodes
+running `mode = "embedded"` or `"cluster"` with `expose_http = true` and
+`http_token = "{env.DIMEDB_TOKEN}"`):
 
 ```toml
 [dimedb]
@@ -139,9 +143,10 @@ mcp_lookup   = true
   `dimedb.toml` are optional—dimeDB pins assigned tags in a sibling
   `dimedb.lock` file (commit it alongside `dimedb.toml`). Table tags must be
   unique integers.
-- **Generating a Wasm rules SDK:** Use `dimedb gen dimedb.toml --lang wasm-rust`
-  from `dimedb-cli` to generate typed guest bindings for your `.wasm` rules
-  module.
+- **Single-file Rust rules vs. `dimedb-cli`:** Pointing `rules = "rules/wallet.rs"`
+  automatically generates guest bindings and compiles to `wasm32-unknown-unknown`
+  under `.unsworn/dimedb-rules/`. If you prefer maintaining a standalone rules
+  crate, you can also run `dimedb gen dimedb.toml --lang wasm-rust` via `dimedb-cli`.
 - **Zero-restart rule hot-swap:** On config reload, if `dir` and `schema` are
   unchanged, Unsworn compiles and hot-swaps the updated `.wasm` rules in place
   without restarting or reloading state—and in `mode = "cluster"`, replicates

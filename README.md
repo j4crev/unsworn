@@ -15,7 +15,7 @@ Unsworn also handles the below parts of your app, configured in `unsworn.toml` i
 | Security | JWT/JWKS, API keys, signed webhooks (Stripe, GitHub, Slack, Standard Webhooks), `require` rules that tie a path to the caller's claims, CORS, IP allow and deny lists, body size limits, outbound services with credentials handlers never hold |
 | Traffic | rate limits, timeouts, response caching |
 | Contracts | params, query, header and body validation (JSON Schema), OpenAPI input and output |
-| State | optional embedded, Raft-clustered, or remote [dimeDB](docs/dimedb.md) transactional store with RPO=0 failover, hot-swappable Wasm rules, at-most-once `request_id`s, `ctx.call` functions, and MCP tools |
+| State | optional embedded, Raft-clustered, or remote [dimeDB](docs/dimedb.md) transactional store with RPO=0 failover, declarative TOML rules & presets (or auto-compiled `.rs`/`.wasm` rules), at-most-once `request_id`s, typed `ctx.call` functions, and MCP tools |
 | Ops | access logs, Prometheus metrics, per-route cost (`unsworn top`), shadow handlers, request IDs, health checks, config hot reload |
 
 ## Two ways to serve a route
