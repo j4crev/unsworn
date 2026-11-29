@@ -567,6 +567,8 @@ before = ["src/a.ts#check"]
                 app: crate::dimedb::DimeApp {
                     name: "Test".into(),
                     version: 1,
+                    preset: None,
+                    presets: Vec::new(),
                 },
                 tables: Vec::new(),
                 commands: Vec::new(),
@@ -574,6 +576,8 @@ before = ["src/a.ts#check"]
             },
             dir: "data/dimedb".into(),
             rules_path: Some("rules.wasm".into()),
+            expose_http: false,
+            http_token: None,
             url: Some("https://dime.internal:8080".into()),
             urls: vec!["https://dime.internal:8080".into()],
             cluster: None,

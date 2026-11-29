@@ -550,6 +550,11 @@
             "null"
           ]
         },
+        "expose_http": {
+          "default": false,
+          "description": "Expose `/dimedb/*` HTTP endpoints on this node so remote Unsworn instances (`mode = \"remote\"`)\ncan talk to it directly. Default: `false`.",
+          "type": "boolean"
+        },
         "fuel_per_check": {
           "description": "Optional Wasmtime fuel budget per `check` call (default: 200_000).",
           "format": "uint64",
@@ -566,6 +571,13 @@
           "default": {},
           "description": "Optional HTTP headers (supports `${env:...}`) sent to the remote dimeDB server.",
           "type": "object"
+        },
+        "http_token": {
+          "description": "Bearer token required on `/dimedb/*` when `expose_http = true` (supports `{env.*}`).",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "lookup_window": {
           "anyOf": [
@@ -650,7 +662,7 @@
           "description": "Retry window for UUIDv7 request IDs (e.g. `\"10m\"`)."
         },
         "rules": {
-          "description": "Compiled WebAssembly rules `.wasm` file for `mode = \"embedded\"` / `\"cluster\"`.",
+          "description": "Rules for `mode = \"embedded\"` / `\"cluster\"`: a `.wasm` binary, a single `.rs` file,\nor a Rust crate directory. Optional when `dimedb.toml` defines declarative rules or a preset.",
           "type": [
             "string",
             "null"

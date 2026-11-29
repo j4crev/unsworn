@@ -92,6 +92,10 @@ pub struct DimeSchema {
 pub struct DimeApp {
     pub name: String,
     pub version: u32,
+    #[serde(default)]
+    pub preset: Option<String>,
+    #[serde(default)]
+    pub presets: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -150,6 +154,8 @@ pub struct DimeVariant {
     pub tag: u8,
     #[serde(default)]
     pub fields: Vec<DimeField>,
+    #[serde(default)]
+    pub has_rule: bool,
 }
 
 #[derive(Deserialize)]
@@ -184,6 +190,8 @@ struct RawDimeVariant {
     tag: Option<u8>,
     #[serde(default)]
     fields: Vec<DimeField>,
+    #[serde(default)]
+    rule: Option<toml::Value>,
 }
 
 /// Compiled peer entry for `mode = "cluster"`.
@@ -217,6 +225,8 @@ pub struct DimeDbConfig {
     pub schema: DimeSchema,
     pub dir: String,
     pub rules_path: Option<String>,
+    pub expose_http: bool,
+    pub http_token: Option<String>,
     pub url: Option<String>,
     pub urls: Vec<String>,
     pub cluster: Option<DimeDbClusterConfig>,
@@ -292,18 +302,183 @@ fn resolve_tag_group(
     Ok((resolved, next_lock))
 }
 
+fn dime_field(name: &str, ty: &str) -> DimeField {
+    DimeField {
+        name: name.into(),
+        ty: ty.into(),
+        default: None,
+    }
+}
+
+fn expand_presets(raw: &mut RawDimeSchema) -> Result<(), String> {
+    let mut preset_names = Vec::new();
+    if let Some(p) = &raw.app.preset {
+        preset_names.push(p.clone());
+    }
+    for p in &raw.app.presets {
+        if !preset_names.contains(p) {
+            preset_names.push(p.clone());
+        }
+    }
+    let dummy_rule = Some(toml::Value::Boolean(true));
+    for name in &preset_names {
+        match name.as_str() {
+            "ledger" => {
+                if !raw.tables.iter().any(|t| t.name == "accounts") {
+                    raw.tables.push(RawDimeTable {
+                        name: "accounts".into(),
+                        tag: None,
+                        key: "u64".into(),
+                        fields: vec![
+                            dime_field("balance", "u64"),
+                            dime_field("credited", "u64"),
+                            dime_field("debited", "u64"),
+                        ],
+                        index: None,
+                        indexes: vec![],
+                    });
+                }
+                let cmds = [
+                    (
+                        "CreateAccount",
+                        vec![dime_field("account", "u64"), dime_field("balance", "u64")],
+                    ),
+                    (
+                        "Deposit",
+                        vec![dime_field("account", "u64"), dime_field("amount", "u64")],
+                    ),
+                    (
+                        "Debit",
+                        vec![dime_field("account", "u64"), dime_field("amount", "u64")],
+                    ),
+                    (
+                        "Transfer",
+                        vec![
+                            dime_field("from", "u64"),
+                            dime_field("to", "u64"),
+                            dime_field("amount", "u64"),
+                        ],
+                    ),
+                ];
+                for (cname, fields) in cmds {
+                    if !raw.commands.iter().any(|c| c.name == cname) {
+                        raw.commands.push(RawDimeVariant {
+                            name: cname.into(),
+                            tag: None,
+                            fields,
+                            rule: dummy_rule.clone(),
+                        });
+                    }
+                }
+                let replies = [
+                    ("Ok", vec![]),
+                    ("Balance", vec![dime_field("balance", "u64")]),
+                    ("Exists", vec![]),
+                    ("NoSuchAccount", vec![]),
+                    ("Insufficient", vec![dime_field("balance", "u64")]),
+                    ("Invalid", vec![]),
+                ];
+                for (rname, fields) in replies {
+                    if !raw.replies.iter().any(|r| r.name == rname) {
+                        raw.replies.push(RawDimeVariant {
+                            name: rname.into(),
+                            tag: None,
+                            fields,
+                            rule: None,
+                        });
+                    }
+                }
+            }
+            "holds" => {
+                if !raw.tables.iter().any(|t| t.name == "holds") {
+                    raw.tables.push(RawDimeTable {
+                        name: "holds".into(),
+                        tag: None,
+                        key: "u64".into(),
+                        fields: vec![
+                            dime_field("owner", "u64"),
+                            dime_field("amount", "u64"),
+                            dime_field("until_ms", "u64"),
+                            dime_field("status", "String"),
+                        ],
+                        index: None,
+                        indexes: vec!["owner".into()],
+                    });
+                }
+                let cmds = [
+                    (
+                        "Reserve",
+                        vec![
+                            dime_field("id", "u64"),
+                            dime_field("owner", "u64"),
+                            dime_field("amount", "u64"),
+                            dime_field("hold_ms", "u64"),
+                        ],
+                    ),
+                    (
+                        "Confirm",
+                        vec![dime_field("id", "u64"), dime_field("owner", "u64")],
+                    ),
+                    (
+                        "Cancel",
+                        vec![dime_field("id", "u64"), dime_field("owner", "u64")],
+                    ),
+                ];
+                for (cname, fields) in cmds {
+                    if !raw.commands.iter().any(|c| c.name == cname) {
+                        raw.commands.push(RawDimeVariant {
+                            name: cname.into(),
+                            tag: None,
+                            fields,
+                            rule: dummy_rule.clone(),
+                        });
+                    }
+                }
+                let replies = [
+                    ("Ok", vec![]),
+                    ("Held", vec![dime_field("until_ms", "u64")]),
+                    ("Taken", vec![]),
+                    ("NotHolder", vec![]),
+                    ("Invalid", vec![]),
+                ];
+                for (rname, fields) in replies {
+                    if !raw.replies.iter().any(|r| r.name == rname) {
+                        raw.replies.push(RawDimeVariant {
+                            name: rname.into(),
+                            tag: None,
+                            fields,
+                            rule: None,
+                        });
+                    }
+                }
+            }
+            other => {
+                return Err(format!(
+                    "unknown dimedb preset `{other}` (supported: `ledger`, `holds`)"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl DimeSchema {
     pub fn from_toml(src: &str) -> Result<Self, String> {
         let (schema, _, _) = Self::from_toml_with_lock(src, None)?;
         Ok(schema)
     }
 
+    pub fn has_all_declarative_rules(&self) -> bool {
+        !self.commands.is_empty() && self.commands.iter().all(|c| c.has_rule)
+    }
+
     pub fn from_toml_with_lock(
         src: &str,
         lock_toml: Option<&str>,
     ) -> Result<(Self, TagLock, bool), String> {
-        let raw: RawDimeSchema =
+        let mut raw: RawDimeSchema =
             toml::from_str(src).map_err(|e| format!("invalid dimedb.toml: {e}"))?;
+        expand_presets(&mut raw)?;
         let existing_lock = match lock_toml {
             Some(s) => TagLock::from_toml(s)?,
             None => TagLock::default(),
@@ -351,6 +526,7 @@ impl DimeSchema {
                 name: c.name,
                 tag,
                 fields: c.fields,
+                has_rule: c.rule.is_some(),
             })
             .collect();
         let replies = raw
@@ -361,6 +537,7 @@ impl DimeSchema {
                 name: r.name,
                 tag,
                 fields: r.fields,
+                has_rule: false,
             })
             .collect();
 
@@ -536,6 +713,151 @@ pub fn find_input_schema(index: &ResolvedDimeIndex) -> Value {
         },
         "required": ["value"],
         "additionalProperties": false
+    })
+}
+
+/// JSON Schema for a dimeDB reply union derived from `[[replies]]`.
+pub fn reply_schema(replies: &[DimeVariant]) -> Value {
+    if replies.is_empty() {
+        return json!({ "type": "object" });
+    }
+    let variants: Vec<Value> = replies
+        .iter()
+        .map(|r| {
+            let mut props = Map::new();
+            props.insert("kind".into(), json!({ "const": r.name }));
+            let mut required = vec![Value::String("kind".into())];
+            for f in &r.fields {
+                props.insert(f.name.clone(), wire_type_to_json_schema(&f.ty));
+                required.push(Value::String(f.name.clone()));
+            }
+            json!({
+                "type": "object",
+                "properties": props,
+                "required": required,
+                "additionalProperties": false
+            })
+        })
+        .collect();
+    if variants.len() == 1 {
+        variants.into_iter().next().unwrap()
+    } else {
+        json!({ "oneOf": variants })
+    }
+}
+
+/// JSON Schema for the response of a mutating dimeDB command.
+pub fn command_output_schema(schema: &DimeSchema) -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "outcome": { "type": "string", "enum": ["done", "rejected"] },
+            "reply": reply_schema(&schema.replies)
+        },
+        "required": ["outcome", "reply"]
+    })
+}
+
+/// JSON Schema for the response of `dimedb.lookup` / `dimedb_lookup`.
+pub fn lookup_output_schema(schema: &DimeSchema) -> Value {
+    json!({
+        "oneOf": [
+            {
+                "type": "object",
+                "properties": {
+                    "state": { "const": "applied" },
+                    "reply": reply_schema(&schema.replies)
+                },
+                "required": ["state", "reply"]
+            },
+            {
+                "type": "object",
+                "properties": {
+                    "state": { "const": "not_applied" },
+                    "retryable": { "type": "boolean" }
+                },
+                "required": ["state", "retryable"]
+            },
+            {
+                "type": "object",
+                "properties": {
+                    "state": { "const": "unknown" },
+                    "reason": { "type": "string" }
+                },
+                "required": ["state"]
+            }
+        ]
+    })
+}
+
+/// JSON Schema for one row of `table`.
+pub fn row_schema(table: &DimeTable) -> Value {
+    let mut props = Map::new();
+    let mut required = Vec::with_capacity(table.fields.len());
+    for f in &table.fields {
+        props.insert(f.name.clone(), wire_type_to_json_schema(&f.ty));
+        required.push(Value::String(f.name.clone()));
+    }
+    json!({
+        "type": "object",
+        "properties": props,
+        "required": required
+    })
+}
+
+/// JSON Schema for the response of `dimedb.get.<table>` / `dimedb_get_<table>`.
+pub fn get_output_schema(table: &DimeTable) -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "found": { "type": "boolean" },
+            "row": { "anyOf": [row_schema(table), { "type": "null" }] }
+        },
+        "required": ["found", "row"]
+    })
+}
+
+/// JSON Schema for the response of `dimedb.list.<table>` / `dimedb_list_<table>`.
+pub fn list_output_schema(table: &DimeTable) -> Value {
+    let key_schema = wire_type_to_json_schema(&table.key);
+    json!({
+        "type": "object",
+        "properties": {
+            "rows": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "key": key_schema.clone(),
+                        "row": row_schema(table)
+                    },
+                    "required": ["key", "row"]
+                }
+            },
+            "next_cursor": { "anyOf": [key_schema, { "type": "null" }] }
+        },
+        "required": ["rows", "next_cursor"]
+    })
+}
+
+/// JSON Schema for the response of `dimedb.find.<table>.by_<field>`.
+pub fn find_output_schema(table: &DimeTable) -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "rows": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "key": wire_type_to_json_schema(&table.key),
+                        "row": row_schema(table)
+                    },
+                    "required": ["key", "row"]
+                }
+            }
+        },
+        "required": ["rows"]
     })
 }
 

@@ -78,6 +78,8 @@ pub struct DimeBackend {
     schema_toml: String,
     #[cfg(feature = "dimedb")]
     lock_toml: String,
+    expose_http: bool,
+    http_token: Option<String>,
     inner: BackendInner,
 }
 
@@ -107,7 +109,6 @@ enum BackendInner {
     },
 }
 
-#[cfg(feature = "dimedb")]
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -117,6 +118,154 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+#[cfg(feature = "dimedb")]
+fn load_or_build_wasm_rules(
+    root: &Path,
+    rules_rel: Option<&str>,
+    schema: &DynamicSchema,
+) -> Result<Option<Vec<u8>>, String> {
+    let Some(rel) = rules_rel else {
+        return Ok(None);
+    };
+    let full_path = root.join(rel);
+    if rel.ends_with(".wasm") {
+        let bytes = std::fs::read(&full_path)
+            .map_err(|e| format!("can't read dimedb rules \"{rel}\": {e}"))?;
+        return Ok(Some(bytes));
+    }
+    if rel.ends_with(".rs") {
+        return compile_single_rs_rules(root, &full_path, schema).map(Some);
+    }
+    if full_path.is_dir() && full_path.join("Cargo.toml").exists() {
+        return compile_crate_rules(root, &full_path).map(Some);
+    }
+    Err(format!(
+        "unsupported dimedb rules path \"{rel}\" (expected `.wasm`, `.rs`, or a Rust crate directory)"
+    ))
+}
+
+#[cfg(feature = "dimedb")]
+fn compile_single_rs_rules(
+    root: &Path,
+    rs_path: &Path,
+    schema: &DynamicSchema,
+) -> Result<Vec<u8>, String> {
+    let abs_rs = rs_path
+        .canonicalize()
+        .map_err(|e| format!("can't resolve dimedb rules \"{}\": {e}", rs_path.display()))?;
+    let crate_dir = root.join(".unsworn").join("dimedb-rules");
+    let src_dir = crate_dir.join("src");
+    std::fs::create_dir_all(&src_dir)
+        .map_err(|e| format!("can't create {}: {e}", src_dir.display()))?;
+
+    let cargo_toml = r#"[package]
+name = "unsworn_dimedb_rules"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = "z"
+lto = true
+panic = "abort"
+"#;
+    let cargo_path = crate_dir.join("Cargo.toml");
+    if std::fs::read_to_string(&cargo_path).ok().as_deref() != Some(cargo_toml) {
+        std::fs::write(&cargo_path, cargo_toml)
+            .map_err(|e| format!("can't write {}: {e}", cargo_path.display()))?;
+    }
+
+    let gen_src = dimedb_wasm::codegen::generate_wasm_rust(schema);
+    let gen_path = src_dir.join("generated.rs");
+    if std::fs::read_to_string(&gen_path).ok().as_deref() != Some(gen_src.as_str()) {
+        std::fs::write(&gen_path, &gen_src)
+            .map_err(|e| format!("can't write {}: {e}", gen_path.display()))?;
+    }
+
+    let escaped = abs_rs.display().to_string().replace('\\', "\\\\").replace('"', "\\\"");
+    let lib_rs = format!(
+        "pub mod generated;\nuse generated::*;\ninclude!(\"{escaped}\");\nexport_rules!(check);\n"
+    );
+    let lib_path = src_dir.join("lib.rs");
+    if std::fs::read_to_string(&lib_path).ok().as_deref() != Some(lib_rs.as_str()) {
+        std::fs::write(&lib_path, &lib_rs)
+            .map_err(|e| format!("can't write {}: {e}", lib_path.display()))?;
+    }
+
+    let target_dir = crate_dir.join("target");
+    let output = std::process::Command::new("cargo")
+        .args([
+            "build",
+            "--release",
+            "--target",
+            "wasm32-unknown-unknown",
+            "--manifest-path",
+        ])
+        .arg(&cargo_path)
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .output()
+        .map_err(|e| format!("failed to run `cargo` to compile dimedb rules: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "failed to compile dimedb Rust rules `{}` to wasm32-unknown-unknown:\n{stderr}",
+            rs_path.display()
+        ));
+    }
+    let wasm_path = target_dir
+        .join("wasm32-unknown-unknown")
+        .join("release")
+        .join("unsworn_dimedb_rules.wasm");
+    std::fs::read(&wasm_path)
+        .map_err(|e| format!("can't read compiled rules \"{}\": {e}", wasm_path.display()))
+}
+
+#[cfg(feature = "dimedb")]
+fn compile_crate_rules(root: &Path, crate_dir: &Path) -> Result<Vec<u8>, String> {
+    let manifest = crate_dir.join("Cargo.toml");
+    let target_dir = root.join(".unsworn").join("dimedb-rules-target");
+    let output = std::process::Command::new("cargo")
+        .args([
+            "build",
+            "--release",
+            "--target",
+            "wasm32-unknown-unknown",
+            "--manifest-path",
+        ])
+        .arg(&manifest)
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .output()
+        .map_err(|e| format!("failed to run `cargo` to compile dimedb rules crate: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "failed to compile dimedb rules crate `{}`:\n{stderr}",
+            crate_dir.display()
+        ));
+    }
+    let release_dir = target_dir.join("wasm32-unknown-unknown").join("release");
+    let mut wasm_files = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&release_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("wasm") {
+                wasm_files.push(p);
+            }
+        }
+    }
+    wasm_files.sort();
+    let wasm_path = wasm_files.into_iter().next().ok_or_else(|| {
+        format!(
+            "no `.wasm` output found in {} (ensure `[lib] crate-type = [\"cdylib\"]`)",
+            release_dir.display()
+        )
+    })?;
+    std::fs::read(&wasm_path)
+        .map_err(|e| format!("can't read compiled rules \"{}\": {e}", wasm_path.display()))
 }
 
 impl DimeBackend {
@@ -142,40 +291,40 @@ impl DimeBackend {
             DimeDbMode::Embedded => {
                 #[cfg(feature = "dimedb")]
                 {
-                    let rules_rel = cfg
-                        .rules_path
-                        .as_deref()
-                        .ok_or("embedded [dimedb] requires `rules`")?;
-                    let wasm_bytes = std::fs::read(root.join(rules_rel))
-                        .map_err(|e| format!("can't read dimedb rules \"{rules_rel}\": {e}"))?;
+                    let (schema, _, _) =
+                        DynamicSchema::from_toml_with_lock(&cfg.schema_toml, Some(&cfg.lock_toml))?;
+                    let wasm_bytes =
+                        load_or_build_wasm_rules(root, cfg.rules_path.as_deref(), &schema)?;
 
                     if let Some(prev) = previous
                         && prev.dir == cfg.dir
                         && prev.schema_toml == cfg.schema_toml
                         && prev.lock_toml == cfg.lock_toml
+                        && prev.expose_http == cfg.expose_http
+                        && prev.http_token == cfg.http_token
                         && let BackendInner::Embedded(eng) = &prev.inner
                     {
-                        let stats = eng.hot_swap(&wasm_bytes)?;
-                        tracing::info!(
-                            compile_us = stats.compile_us,
-                            instantiate_us = stats.instantiate_us,
-                            "hot-swapped dimedb Wasm rules"
-                        );
+                        if let Some(bytes) = &wasm_bytes {
+                            let stats = eng.hot_swap(bytes)?;
+                            tracing::info!(
+                                compile_us = stats.compile_us,
+                                instantiate_us = stats.instantiate_us,
+                                "hot-swapped dimedb Wasm rules"
+                            );
+                        }
                         return Ok(prev.clone());
                     }
 
-                    let (schema, _, _) =
-                        DynamicSchema::from_toml_with_lock(&cfg.schema_toml, Some(&cfg.lock_toml))?;
                     let opts = build_options(cfg);
                     let wasm_cfg = WasmConfig {
                         consume_fuel: true,
                         fuel_per_check: cfg.fuel_per_check,
                         ..WasmConfig::default()
                     };
-                    let eng = DynamicEngine::open(
+                    let eng = DynamicEngine::open_with_rules(
                         &root.join(&cfg.dir),
                         schema,
-                        &wasm_bytes,
+                        wasm_bytes.as_deref(),
                         opts,
                         wasm_cfg,
                     )?;
@@ -183,6 +332,8 @@ impl DimeBackend {
                         dir: cfg.dir.clone(),
                         schema_toml: cfg.schema_toml.clone(),
                         lock_toml: cfg.lock_toml.clone(),
+                        expose_http: cfg.expose_http,
+                        http_token: cfg.http_token.clone(),
                         inner: BackendInner::Embedded(Arc::new(eng)),
                     }))
                 }
@@ -197,27 +348,29 @@ impl DimeBackend {
             DimeDbMode::Cluster => {
                 #[cfg(feature = "dimedb")]
                 {
-                    let rules_rel = cfg
-                        .rules_path
-                        .as_deref()
-                        .ok_or("cluster [dimedb] requires `rules`")?;
-                    let wasm_bytes = std::fs::read(root.join(rules_rel))
-                        .map_err(|e| format!("can't read dimedb rules \"{rules_rel}\": {e}"))?;
                     let cl = cfg
                         .cluster
                         .as_ref()
                         .ok_or("cluster [dimedb] requires `[dimedb.cluster]`")?;
+                    let (schema, _, _) =
+                        DynamicSchema::from_toml_with_lock(&cfg.schema_toml, Some(&cfg.lock_toml))?;
+                    let wasm_bytes =
+                        load_or_build_wasm_rules(root, cfg.rules_path.as_deref(), &schema)?;
 
                     if let Some(prev) = previous
                         && prev.dir == cfg.dir
                         && prev.schema_toml == cfg.schema_toml
                         && prev.lock_toml == cfg.lock_toml
+                        && prev.expose_http == cfg.expose_http
+                        && prev.http_token == cfg.http_token
                         && let BackendInner::Cluster { node, .. } = &prev.inner
                     {
-                        if node.is_leader() {
+                        if let Some(bytes) = wasm_bytes
+                            && node.is_leader()
+                        {
                             let node = node.clone();
                             tokio::spawn(async move {
-                                if let Err(e) = node.hot_swap_async(wasm_bytes).await {
+                                if let Err(e) = node.hot_swap_async(bytes).await {
                                     tracing::warn!(error = %e, "cluster-wide dimedb rule hot-swap failed");
                                 } else {
                                     tracing::info!(
@@ -229,8 +382,6 @@ impl DimeBackend {
                         return Ok(prev.clone());
                     }
 
-                    let (schema, _, _) =
-                        DynamicSchema::from_toml_with_lock(&cfg.schema_toml, Some(&cfg.lock_toml))?;
                     let opts = build_options(cfg);
                     let wasm_cfg = WasmConfig {
                         consume_fuel: true,
@@ -259,10 +410,10 @@ impl DimeBackend {
                         heartbeat_interval_ticks: 3,
                         read_consistency,
                     };
-                    let node = DynamicClusterNode::open(
+                    let node = DynamicClusterNode::open_with_rules(
                         &root.join(&cfg.dir),
                         schema,
-                        &wasm_bytes,
+                        wasm_bytes.as_deref(),
                         opts,
                         wasm_cfg,
                         cluster_cfg,
@@ -271,6 +422,8 @@ impl DimeBackend {
                         dir: cfg.dir.clone(),
                         schema_toml: cfg.schema_toml.clone(),
                         lock_toml: cfg.lock_toml.clone(),
+                        expose_http: cfg.expose_http,
+                        http_token: cfg.http_token.clone(),
                         inner: BackendInner::Cluster {
                             node: Arc::new(node),
                             peer_urls,
@@ -312,6 +465,8 @@ impl DimeBackend {
                     schema_toml: cfg.schema_toml.clone(),
                     #[cfg(feature = "dimedb")]
                     lock_toml: cfg.lock_toml.clone(),
+                    expose_http: false,
+                    http_token: None,
                     inner: BackendInner::Remote {
                         urls,
                         leader_idx: AtomicUsize::new(0),
@@ -332,6 +487,23 @@ impl DimeBackend {
         #[cfg(not(feature = "dimedb"))]
         {
             false
+        }
+    }
+
+    /// True if this backend exposes the opt-in `/dimedb/*` HTTP endpoints for
+    /// remote Unsworn clients (`mode = "remote"`).
+    pub fn exposes_http(&self) -> bool {
+        self.expose_http
+    }
+
+    /// Verifies the `Authorization: Bearer <token>` header against `http_token`
+    /// in constant time. Returns `true` when no `http_token` is configured.
+    pub fn verify_http_token(&self, auth_header: Option<&str>) -> bool {
+        match &self.http_token {
+            Some(expected) => auth_header
+                .and_then(|h| h.strip_prefix("Bearer "))
+                .is_some_and(|p| ct_eq(p.as_bytes(), expected.as_bytes())),
+            None => true,
         }
     }
 
@@ -638,7 +810,16 @@ fn op_to_path(prefix: &str, base_url: &str, op: &str) -> Result<String, DimeErro
 
 /// Parses an internal `/_unsworn/dimedb/...` path back into a virtual op string.
 pub fn parse_internal_path(path: &str) -> Option<String> {
-    let rest = path.strip_prefix("/_unsworn/dimedb/")?;
+    parse_prefixed_path("/_unsworn/dimedb/", path)
+}
+
+/// Parses an opt-in remote-client `/dimedb/...` path back into a virtual op string.
+pub fn parse_http_path(path: &str) -> Option<String> {
+    parse_prefixed_path("/dimedb/", path)
+}
+
+fn parse_prefixed_path(prefix: &str, path: &str) -> Option<String> {
+    let rest = path.strip_prefix(prefix)?;
     if let Some(cmd) = rest.strip_prefix("cmd/")
         && !cmd.is_empty()
         && !cmd.contains('/')

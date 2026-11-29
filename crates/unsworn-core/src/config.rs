@@ -120,8 +120,15 @@ pub struct RawDimeDb {
     pub schema: String,
     /// Database directory for `mode = "embedded"` / `"cluster"`. Default: `"data/dimedb"`.
     pub dir: Option<String>,
-    /// Compiled WebAssembly rules `.wasm` file for `mode = "embedded"` / `"cluster"`.
+    /// Rules for `mode = "embedded"` / `"cluster"`: a `.wasm` binary, a single `.rs` file,
+    /// or a Rust crate directory. Optional when `dimedb.toml` defines declarative rules or a preset.
     pub rules: Option<String>,
+    /// Expose `/dimedb/*` HTTP endpoints on this node so remote Unsworn instances (`mode = "remote"`)
+    /// can talk to it directly. Default: `false`.
+    #[serde(default)]
+    pub expose_http: bool,
+    /// Bearer token required on `/dimedb/*` when `expose_http = true` (supports `{env.*}`).
+    pub http_token: Option<String>,
     /// Remote dimeDB server URL for `mode = "remote"`.
     pub url: Option<String>,
     /// Multiple remote dimeDB node URLs for `mode = "remote"` with automatic failover.

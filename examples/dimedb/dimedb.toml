@@ -1,0 +1,27 @@
+[app]
+name = "Wallet"
+version = 1
+preset = "ledger"
+
+# You can extend a preset with your own declarative commands—still zero Rust/Wasm!
+[[commands]]
+name = "ApplyFee"
+fields = [
+  { name = "account", type = "u64" },
+  { name = "fee", type = "u64" },
+]
+
+[commands.rule]
+load = { old = { get = "accounts", key = "cmd.account", or_reject = "NoSuchAccount" } }
+require = [
+  { check = "cmd.fee > 0", reject = "Invalid" },
+  { check = "old.balance >= cmd.fee", reject = "Insufficient", with = { balance = "old.balance" } },
+]
+put = [
+  { table = "accounts", key = "cmd.account", set = {
+    balance  = "old.balance - cmd.fee",
+    credited = "old.credited",
+    debited  = "old.debited + cmd.fee",
+  }},
+]
+reply = { kind = "Balance", balance = "old.balance - cmd.fee" }

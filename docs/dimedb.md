@@ -25,11 +25,24 @@ Choose the mode that matches how you deploy Unsworn:
 [dimedb]
 mode          = "embedded"
 schema        = "dimedb.toml"
-rules         = "rules/wallet.wasm"
+# Optional: omit `rules` when `dimedb.toml` uses a built-in `preset` or
+# declarative `[commands.rule]` blocks. Or point `rules` at a single `.rs`
+# file (auto-compiled to Wasm), a Rust crate dir, or a pre-built `.wasm`.
+rules         = "rules/wallet.rs"
 dir           = "data/dimedb"
+expose_http   = true                       # optional: serve `/dimedb/*` for remote Unsworn nodes
+http_token    = "{env.DIMEDB_TOKEN}"       # Bearer token for `/dimedb/*`
 retry_window  = "10m"
 lookup_window = "1h"
 ```
+
+### Rules: three tiers (zero-toolchain → single-file Rust → Wasm)
+
+1. **Built-in presets (`preset = "ledger"` or `"holds"`):** Declare `[app] preset = "ledger"` in `dimedb.toml` and omit `rules` entirely—no `rustc` or `.wasm` needed.
+2. **Declarative `[commands.rule]` blocks in `dimedb.toml`:** Express `load` (`get` / `count`), `require`, `put`, `delete`, and `reply` directly in TOML with checked arithmetic and `now_ms`. Can be combined with presets.
+3. **Single-file `.rs` or `.wasm` fallback:** Set `rules = "rules/wallet.rs"` (Unsworn auto-generates bindings, compiles to `wasm32-unknown-unknown` under `.unsworn/`, and hot-swaps on save) or `rules = "rules/wallet.wasm"` for a pre-built module. Commands with `[commands.rule]` still run natively while remaining commands fall back to Wasm.
+
+See [`examples/dimedb`](../examples/dimedb/README.md) for a complete runnable project.
 
 ### Embedded Raft cluster (`mode = "cluster"`)
 
