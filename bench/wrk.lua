@@ -5,13 +5,15 @@
 -- transactional write benchmarks such as [dimedb]).
 -- If BENCH_ACCOUNTS >= 2 and BENCH_FROM_TOKEN / BENCH_TO_TOKEN are set, each
 -- request also picks two distinct accounts in 1..BENCH_ACCOUNTS (for transfer
--- benchmarks debiting one account and crediting another).
+-- benchmarks debiting one account and crediting another). BENCH_CONTENTION
+-- (0..100) sets the percentage of requests directed at the hot pair (1 <-> 2).
 local method = os.getenv("BENCH_METHOD")
 local body_file = os.getenv("BENCH_BODY_FILE")
 local unique_token = os.getenv("BENCH_UNIQUE_ID_TOKEN")
 local from_token = os.getenv("BENCH_FROM_TOKEN")
 local to_token = os.getenv("BENCH_TO_TOKEN")
 local accounts_n = tonumber(os.getenv("BENCH_ACCOUNTS") or "0") or 0
+local contention_pct = tonumber(os.getenv("BENCH_CONTENTION") or "0") or 0
 local body_template = nil
 
 if method then wrk.method = method end
@@ -51,9 +53,14 @@ if unique_token and unique_token ~= "" then
     local body = string.gsub(body_template, unique_token, tostring(id_prefix + req_seq))
     if pick_accounts then
       rng = (rng * 1664525 + 1013904223) % 4294967296
-      local from_id = (rng % accounts_n) + 1
+      local pool = accounts_n
+      if contention_pct > 0 and (rng % 100) < contention_pct then
+        pool = 2
+      end
       rng = (rng * 1664525 + 1013904223) % 4294967296
-      local to_id = ((from_id - 1 + 1 + (rng % (accounts_n - 1))) % accounts_n) + 1
+      local from_id = (rng % pool) + 1
+      rng = (rng * 1664525 + 1013904223) % 4294967296
+      local to_id = ((from_id - 1 + 1 + (rng % (pool - 1))) % pool) + 1
       body = string.gsub(body, from_token, tostring(from_id))
       body = string.gsub(body, to_token, tostring(to_id))
     end
