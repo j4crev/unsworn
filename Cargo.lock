@@ -765,9 +765,9 @@ dependencies = [
 
 [[package]]
 name = "dimedb"
-version = "0.4.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2236baefe4519abeaf8698e2038f07df0a3e1899d4587d18cd32ae4034126d93"
+checksum = "1a243a02d275dcfdacf7cc25b4cca5906d0e4e20accda59421488fd6667217dc"
 dependencies = [
  "crc32c",
  "dimedb-derive",
@@ -775,9 +775,9 @@ dependencies = [
 
 [[package]]
 name = "dimedb-consensus"
-version = "0.4.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7177c2e3ad870649e93b3b318ee5c22e3bef4784ada91caa72881341ec4220b0"
+checksum = "a0ed62f2b3407e0b9d8f9d4c72f6a1e0370b1ec002ae5273aac60a518c7ef093"
 dependencies = [
  "crc32c",
  "dimedb",
@@ -785,9 +785,9 @@ dependencies = [
 
 [[package]]
 name = "dimedb-derive"
-version = "0.4.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8100d76bcc1af0939db62cc684fc2d46288793eb5d06f13e4f6cc7ac6a432d59"
+checksum = "3a81ce5228d92ac50b9f0835bf5fa4c090bb33c25b28c532ff7a43fc9efbf003"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -796,9 +796,9 @@ dependencies = [
 
 [[package]]
 name = "dimedb-wasm"
-version = "0.4.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "28a6371ab6060b47a7a4e8f1b1a64309c6e0b188ef8c7d54bb902ab5066a020e"
+checksum = "91593972e7cb3327b7b6559be3fa208f850c5bd28776110c11b39b385e2be33d"
 dependencies = [
  "dimedb",
  "dimedb-consensus",
