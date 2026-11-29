@@ -600,7 +600,7 @@ pub fn build(opts: &BuildOptions, unsworn_image: Option<&str>, target: For) -> R
     };
     let config_text = std::fs::read_to_string(root.join(&opts.config)).unwrap_or_default();
     let unsworn = unsworn_image.map_or_else(
-        || format!("ghcr.io/j4crev/unsworn:v{}", unsworn_core::VERSION),
+        || format!("ghcr.io/j4crev/unsworn:v{}", env!("CARGO_PKG_VERSION")),
         String::from,
     );
     let image = plan(&project, &config_text, &Disk { root }, unsworn);

@@ -170,7 +170,8 @@ async function send(method, path, { headers = [], body = null, b = shared } = {}
 }
 
 test("loads a project and reports errors", () => {
-  assert.equal(version(), JSON.parse(readFileSync(new URL("../../../sdk/js/package.json", import.meta.url))).version);
+  const sdkVersion = JSON.parse(readFileSync(new URL("../../../sdk/js/package.json", import.meta.url))).version;
+  assert.equal(version().split(".").slice(0, 2).join("."), sdkVersion.split(".").slice(0, 2).join("."));
   assert.deepEqual(app.handlers, ["src/auth.ts#tenant", "src/users.ts#count", "src/users.ts#create", "src/users.ts#get", "src/users.ts#upload"]);
   assert.throws(() => new Unsworn("unsworn.toml", FILES, {}, false), /UPSTREAM/);
 });

@@ -365,13 +365,36 @@ fn check_sdk(root: &Path) -> Result<PathBuf, String> {
         .ok()
         .and_then(|v| v["version"].as_str().map(String::from))
         .unwrap_or_default();
-    if version != unsworn_core::VERSION {
+    if !sdk_version_compatible(&version, unsworn_core::VERSION) {
         return Err(format!(
             "@unswornjs/sdk is {version}, but this unsworn is {}; run `{install}`",
             unsworn_core::VERSION
         ));
     }
     Ok(path.parent().unwrap_or(root).to_path_buf())
+}
+
+/// Whether two semver strings share the same compatibility series:
+/// - For `0.x.y`: same `(major, minor)` (patch bumps are backward-compatible).
+/// - For `>= 1.0.0`: same `major` (minor/patch bumps are backward-compatible).
+fn sdk_version_compatible(sdk: &str, core: &str) -> bool {
+    let parse = |s: &str| -> Option<(u64, u64)> {
+        let mut parts = s.split('.');
+        let major: u64 = parts.next()?.parse().ok()?;
+        let minor: u64 = parts.next()?.parse().ok()?;
+        let patch = parts.next()?;
+        let patch_num = patch.split(['-', '+']).next()?;
+        let _: u64 = patch_num.parse().ok()?;
+        Some((major, minor))
+    };
+    let (Some((smaj, smin)), Some((cmaj, cmin))) = (parse(sdk), parse(core)) else {
+        return sdk == core;
+    };
+    if cmaj == 0 {
+        smaj == 0 && smin == cmin
+    } else {
+        smaj == cmaj
+    }
 }
 
 /// Every module a handler reference names, sorted.
@@ -463,5 +486,18 @@ mod tests {
             ),
             "../../dist/cloudflare/wrangler.json"
         );
+    }
+
+    #[test]
+    fn sdk_version_allows_patch_drift() {
+        assert!(sdk_version_compatible("0.12.0", "0.12.0"));
+        assert!(sdk_version_compatible("0.12.0", "0.12.1"));
+        assert!(sdk_version_compatible("0.12.2", "0.12.0"));
+        assert!(!sdk_version_compatible("0.11.0", "0.12.0"));
+        assert!(!sdk_version_compatible("0.12.0", "0.13.0"));
+        assert!(sdk_version_compatible("1.0.0", "1.2.3"));
+        assert!(!sdk_version_compatible("1.0.0", "2.0.0"));
+        assert!(!sdk_version_compatible("", "0.12.0"));
+        assert!(!sdk_version_compatible("invalid", "0.12.0"));
     }
 }
