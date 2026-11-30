@@ -3319,7 +3319,7 @@ checksum = "b39abd59bf32521c7f2301b52d05a6a2c975b6003521cbd0c6dc1582f0a22104"
 
 [[package]]
 name = "unsworn"
-version = "0.12.2"
+version = "0.12.3"
 dependencies = [
  "arc-swap",
  "async-compression",
@@ -3363,14 +3363,14 @@ dependencies = [
 
 [[package]]
 name = "unsworn-bench-handlers"
-version = "0.12.2"
+version = "0.12.3"
 dependencies = [
  "unsworn-sdk",
 ]
 
 [[package]]
 name = "unsworn-core"
-version = "0.12.2"
+version = "0.12.3"
 dependencies = [
  "base64",
  "bytes",
@@ -3399,7 +3399,7 @@ dependencies = [
 
 [[package]]
 name = "unsworn-proto"
-version = "0.12.2"
+version = "0.12.3"
 dependencies = [
  "bytes",
  "serde",
@@ -3424,7 +3424,7 @@ dependencies = [
 
 [[package]]
 name = "unsworn-wasm"
-version = "0.12.2"
+version = "0.12.3"
 dependencies = [
  "bytes",
  "futures-util",
