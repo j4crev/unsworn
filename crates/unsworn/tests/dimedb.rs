@@ -677,15 +677,49 @@ rules = "rules.wasm"
     assert_eq!(matches[1]["key"], 3);
 }
 
+/// Calls a dimedb MCP tool on a cluster node until it gives a definite answer,
+/// and returns the tool's JSON.
+///
+/// While a leader is being elected (at startup, or after a node is killed) a
+/// call can fail as a tool error, or come back `"outcome": "unknown"` when
+/// leadership changes with the write in flight. Retrying with the same
+/// `request_id` is safe: dimedb applies a request at most once and answers a
+/// retry of one it already committed with the original reply.
+#[cfg(feature = "dimedb")]
+async fn call_cluster_tool(url: &str, id: u64, tool: &str, arguments: Value) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (status, resp) = post_mcp(
+            url,
+            "tools/call",
+            Some(tool),
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": tool, "arguments": arguments }
+            }),
+        )
+        .await;
+        if status == 200
+            && resp["result"]["isError"] != json!(true)
+            && let Some(text) = resp["result"]["content"][0]["text"].as_str()
+            && let Ok(out) = serde_json::from_str::<Value>(text)
+            && out["outcome"] != "unknown"
+        {
+            return out;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{tool} gave no definite answer within 10s (status={status}): {resp}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 #[cfg(feature = "dimedb")]
 #[tokio::test]
 async fn cluster_mode_transparent_forwarding_and_rpo_zero_failover() {
-    let parse_tool_json = |resp: &Value| -> Value {
-        let text = resp["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap_or_else(|| panic!("expected MCP tool text content, got: {resp}"));
-        serde_json::from_str(text).expect("tool JSON")
-    };
     let http_ports = [free_port(), free_port(), free_port()];
     let raft_ports = [free_port(), free_port(), free_port()];
     let dirs = [
@@ -769,129 +803,56 @@ peers = [{peers_toml}]
         .collect();
 
     // 1. Create account via node 1 (automatically forwards to leader if node 1 is a follower).
-    //    Retry briefly in case initial Raft leader election takes > ELECTION_WAIT_MAX on a busy runner.
-    let create_deadline = Instant::now() + Duration::from_secs(10);
-    let r1 = loop {
-        let (status, resp) = post_mcp(
-            &mcp_urls[0],
-            "tools/call",
-            Some("dimedb_create_account"),
-            json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/call",
-                "params": {
-                    "name": "dimedb_create_account",
-                    "arguments": { "request_id": 1001, "account": 7, "balance": 200 }
-                }
-            }),
-        )
-        .await;
-        if status == 200 && resp["result"]["isError"] != json!(true) {
-            break resp;
-        }
-        assert!(
-            Instant::now() < create_deadline,
-            "create failed after waiting for cluster election (status={status}): {resp}"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    };
-    assert_eq!(parse_tool_json(&r1)["outcome"], "done");
-
-    // 2. Debit via node 2 (proves follower->leader forwarding works seamlessly).
-    let (status, r2) = post_mcp(
-        &mcp_urls[1],
-        "tools/call",
-        Some("dimedb_debit"),
-        json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {
-                "name": "dimedb_debit",
-                "arguments": { "request_id": 1002, "account": 7, "amount": 50 }
-            }
-        }),
+    //    Retries cover the initial Raft leader election and an `unknown` answer.
+    let r1 = call_cluster_tool(
+        &mcp_urls[0],
+        1,
+        "dimedb_create_account",
+        json!({ "request_id": 1001, "account": 7, "balance": 200 }),
     )
     .await;
-    assert_eq!(status, 200, "debit failed: {r2}");
-    let r2_json = parse_tool_json(&r2);
-    assert_eq!(r2_json["outcome"], "done");
-    assert_eq!(r2_json["reply"]["balance"], 150);
+    assert_eq!(r1["outcome"], "done");
+
+    // 2. Debit via node 2 (proves follower->leader forwarding works seamlessly).
+    let r2 = call_cluster_tool(
+        &mcp_urls[1],
+        2,
+        "dimedb_debit",
+        json!({ "request_id": 1002, "account": 7, "amount": 50 }),
+    )
+    .await;
+    assert_eq!(r2["outcome"], "done");
+    assert_eq!(r2["reply"]["balance"], 150);
 
     // 3. Kill node 1 abruptly (may be leader or follower) -> surviving 2-node quorum stays live!
     guards[0].take();
 
     // 4. Retry request_id=1002 on node 2 -> must return cached balance 150 (RPO=0, no double-debit!).
-    //    Retry briefly in case node 1 was the leader and the surviving 2-node quorum is still electing a new leader.
-    let failover_deadline = Instant::now() + Duration::from_secs(10);
-    let r3 = loop {
-        let (status, resp) = post_mcp(
-            &mcp_urls[1],
-            "tools/call",
-            Some("dimedb_debit"),
-            json!({
-                "jsonrpc": "2.0",
-                "id": 3,
-                "method": "tools/call",
-                "params": {
-                    "name": "dimedb_debit",
-                    "arguments": { "request_id": 1002, "account": 7, "amount": 50 }
-                }
-            }),
-        )
-        .await;
-        if status == 200 && resp["result"]["isError"] != json!(true) {
-            break resp;
-        }
-        assert!(
-            Instant::now() < failover_deadline,
-            "retry after failover failed while waiting for new leader (status={status}): {resp}"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    };
-    let r3_json = parse_tool_json(&r3);
-    assert_eq!(r3_json["outcome"], "done");
-    assert_eq!(r3_json["reply"]["balance"], 150);
+    //    If node 1 was the leader, the surviving 2-node quorum first elects a new one.
+    let r3 = call_cluster_tool(
+        &mcp_urls[1],
+        3,
+        "dimedb_debit",
+        json!({ "request_id": 1002, "account": 7, "amount": 50 }),
+    )
+    .await;
+    assert_eq!(r3["outcome"], "done");
+    assert_eq!(r3["reply"]["balance"], 150);
 
     // 5. Commit a new debit on node 3 and read it back linearizably!
-    let (status, r4) = post_mcp(
+    let r4 = call_cluster_tool(
         &mcp_urls[2],
-        "tools/call",
-        Some("dimedb_debit"),
-        json!({
-            "jsonrpc": "2.0",
-            "id": 4,
-            "method": "tools/call",
-            "params": {
-                "name": "dimedb_debit",
-                "arguments": { "request_id": 1003, "account": 7, "amount": 25 }
-            }
-        }),
+        4,
+        "dimedb_debit",
+        json!({ "request_id": 1003, "account": 7, "amount": 25 }),
     )
     .await;
-    assert_eq!(status, 200, "new debit after failover failed: {r4}");
-    assert_eq!(parse_tool_json(&r4)["reply"]["balance"], 125);
+    assert_eq!(r4["outcome"], "done");
+    assert_eq!(r4["reply"]["balance"], 125);
 
-    let (status, g) = post_mcp(
-        &mcp_urls[2],
-        "tools/call",
-        Some("dimedb_get_accounts"),
-        json!({
-            "jsonrpc": "2.0",
-            "id": 5,
-            "method": "tools/call",
-            "params": {
-                "name": "dimedb_get_accounts",
-                "arguments": { "key": 7 }
-            }
-        }),
-    )
-    .await;
-    assert_eq!(status, 200, "get after failover failed: {g}");
-    let g_json = parse_tool_json(&g);
-    assert_eq!(g_json["found"], true);
-    assert_eq!(g_json["row"]["balance"], 125);
+    let g = call_cluster_tool(&mcp_urls[2], 5, "dimedb_get_accounts", json!({ "key": 7 })).await;
+    assert_eq!(g["found"], true);
+    assert_eq!(g["row"]["balance"], 125);
 }
 
 #[tokio::test]
