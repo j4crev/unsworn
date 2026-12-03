@@ -629,7 +629,23 @@ fn check_jwt(
     }
     let set = keys(&scheme.name).ok_or("signing keys aren't available yet")?;
 
-    let validation = scheme.validation();
+    // `jsonwebtoken` 12 rejects a `Validation` whose `.algorithms` spans more
+    // than one algorithm family (e.g. default JWKS `[RS256, PS256, ES256, EdDSA]`).
+    // `header.alg` was already verified against `scheme.algorithms` above.
+    let single_alg_validation;
+    let validation = if scheme.algorithms.len() == 1 {
+        scheme.validation()
+    } else {
+        single_alg_validation = {
+            let mut v = Validation::new(header.alg);
+            v.validate_exp = false;
+            v.validate_nbf = false;
+            v.validate_aud = false;
+            v.required_spec_claims.clear();
+            v
+        };
+        &single_alg_validation
+    };
 
     let candidates = set.keys.iter().filter(|(kid, _, alg)| {
         let kid_ok = match (&header.kid, kid) {
