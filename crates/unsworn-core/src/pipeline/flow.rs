@@ -640,12 +640,15 @@ async fn prepare<H: Host>(
     };
     // Only a handler reads the copied headers: the route's own or a
     // `before` handler. Static answers and proxied requests skip the copy,
-    // and so does MCP, which builds each tool's request itself.
+    // and so does MCP, which builds each tool's request itself. When there
+    // are no `before` handlers and a response may come from the cache,
+    // defer copying headers until a cache miss reaches `run_action`.
     let for_a_handler = match route.action {
         Action::Handler(_) => true,
         Action::Mcp => false,
         _ => !eff.before.is_empty(),
     };
+    let copy_headers_now = for_a_handler && (!eff.before.is_empty() || cache_key.is_none());
     let template = ProtoRequest {
         route: route.path.clone(),
         method,
@@ -653,7 +656,7 @@ async fn prepare<H: Host>(
         params,
         query,
         raw_query: parts.uri.query().map(String::from),
-        headers: if for_a_handler {
+        headers: if copy_headers_now {
             header_map(&parts.headers)
         } else {
             Default::default()
@@ -910,6 +913,9 @@ async fn run_action<H: Host>(
             // The last use of the request, so it moves instead of copying
             // its headers and JSON body again.
             let mut request = template;
+            if request.headers.is_empty() && !parts.headers.is_empty() {
+                request.headers = header_map(&parts.headers);
+            }
             request.handler = h.raw.clone();
             request.phase = Phase::Handle;
             request.context = context;
