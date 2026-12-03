@@ -253,28 +253,58 @@ pub fn cache_key(
     scheme: Option<&str>,
 ) -> String {
     use sha2::{Digest, Sha256};
+
+    #[inline]
+    fn fmt_usize(mut n: usize, buf: &mut [u8; 24]) -> &[u8] {
+        if n == 0 {
+            buf[23] = b'0';
+            return &buf[23..];
+        }
+        let mut i = 24;
+        while n > 0 {
+            i -= 1;
+            buf[i] = b'0' + (n % 10) as u8;
+            n /= 10;
+        }
+        &buf[i..]
+    }
+
     let method = if method == "HEAD" { "GET" } else { method };
     let mut hash = Sha256::new();
-    let mut part = |value: Option<&str>| match value {
+    let mut num_buf = [0u8; 24];
+    let mut len_buf = [0u8; 24];
+
+    let mut part = |value: Option<&[u8]>| match value {
         None => hash.update(b"-"),
         Some(v) => {
-            hash.update(format!("+{}:", v.len()).as_bytes());
-            hash.update(v.as_bytes());
+            hash.update(b"+");
+            hash.update(fmt_usize(v.len(), &mut len_buf));
+            hash.update(b":");
+            hash.update(v);
         }
     };
-    part(Some(&route.to_string()));
-    part(Some(method));
-    part(Some(path));
-    part(raw_query);
-    part(Some(&vary.len().to_string()));
+
+    part(Some(fmt_usize(route, &mut num_buf)));
+    part(Some(method.as_bytes()));
+    part(Some(path.as_bytes()));
+    part(raw_query.map(str::as_bytes));
+    part(Some(fmt_usize(vary.len(), &mut num_buf)));
     for (name, value) in vary {
-        part(Some(name));
-        part(value.as_deref());
+        part(Some(name.as_bytes()));
+        part(value.as_deref().map(str::as_bytes));
     }
-    part(key);
-    part(scheme);
-    let hex: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
-    format!("resp|{hex}")
+    part(key.map(str::as_bytes));
+    part(scheme.map(str::as_bytes));
+
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = hash.finalize();
+    let mut out = [0u8; 5 + 64];
+    out[..5].copy_from_slice(b"resp|");
+    for (i, &b) in digest.iter().enumerate() {
+        out[5 + i * 2] = HEX[(b >> 4) as usize];
+        out[5 + i * 2 + 1] = HEX[(b & 0x0f) as usize];
+    }
+    std::str::from_utf8(&out).expect("ascii hex").to_owned()
 }
 
 #[cfg(test)]
