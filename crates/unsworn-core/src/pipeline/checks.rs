@@ -184,14 +184,23 @@ pub fn validate_inputs(
         }
     };
     if let Some(rules) = &route.validation.headers {
-        let pairs: Vec<(String, String)> = headers
-            .iter()
-            .filter_map(|(k, v)| {
-                v.to_str()
-                    .ok()
-                    .map(|v| (k.as_str().to_string(), v.to_string()))
-            })
-            .collect();
+        let mut non_utf8 = Vec::new();
+        let mut pairs: Vec<(String, String)> = Vec::with_capacity(headers.len());
+        for (k, v) in headers {
+            match v.to_str() {
+                Ok(v) => pairs.push((k.as_str().to_string(), v.to_string())),
+                Err(_) if rules.specs.iter().any(|s| s.name == k.as_str()) => {
+                    non_utf8.push(crate::validate::FieldError {
+                        location: format!("headers.{}", k.as_str()),
+                        message: format!("{} contains invalid header characters", k.as_str()),
+                    });
+                }
+                Err(_) => {}
+            }
+        }
+        if !non_utf8.is_empty() {
+            return Err(invalid("headers", &non_utf8));
+        }
         rules.apply(&pairs).map_err(|e| invalid("headers", &e))?;
     }
     Ok((params, query))

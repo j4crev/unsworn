@@ -80,13 +80,16 @@ pub fn cache_method(method: &str) -> bool {
 }
 
 /// Whether a response to an authenticated request may be cached under this
-/// rule: only if the cache key separates users, by varying on a header that
-/// carries credentials or by keying on a claim. `credential_headers` are the
-/// (lowercase) headers the route's auth schemes read.
+/// rule: only if the cache key separates users, by varying on every header
+/// that carries credentials for the route's auth schemes (when every scheme
+/// is header-carried) or by keying on a claim. `credential_headers` are the
+/// (lowercase) headers the route's auth schemes read; an empty string entry
+/// marks a scheme whose credential is not in a header (such as a query key).
 pub fn cache_separates_users(rule: &CacheRule, credential_headers: &[String]) -> bool {
-    rule.vary
-        .iter()
-        .any(|h| h == "authorization" || credential_headers.contains(h))
+    (!credential_headers.is_empty()
+        && credential_headers
+            .iter()
+            .all(|h| !h.is_empty() && rule.vary.contains(h)))
         || matches!(rule.key, Some(KeySource::Claim(_)))
 }
 
@@ -503,6 +506,22 @@ mod tests {
             key: None,
         };
         assert!(!cache_separates_users(&rule, &[]));
+        rule.vary = vec!["authorization".into()];
+        assert!(!cache_separates_users(&rule, &["x-api-key".into()]));
+        assert!(cache_separates_users(&rule, &["authorization".into()]));
+        assert!(!cache_separates_users(
+            &rule,
+            &["authorization".into(), "x-api-key".into()]
+        ));
+        rule.vary = vec!["authorization".into(), "x-api-key".into()];
+        assert!(cache_separates_users(
+            &rule,
+            &["authorization".into(), "x-api-key".into()]
+        ));
+        assert!(!cache_separates_users(
+            &rule,
+            &["authorization".into(), "".into()]
+        ));
         rule.vary = vec!["x-api-key".into()];
         assert!(cache_separates_users(&rule, &["x-api-key".into()]));
         rule.vary.clear();

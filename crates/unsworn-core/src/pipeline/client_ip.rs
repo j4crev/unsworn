@@ -33,14 +33,23 @@ impl ClientIp {
         Ok(ClientIp { trust_all, nets })
     }
 
+    fn in_nets(&self, ip: IpAddr) -> bool {
+        self.nets.iter().any(|n| n.contains(&ip))
+    }
+
     fn trusted(&self, ip: IpAddr) -> bool {
-        self.trust_all || self.nets.iter().any(|n| n.contains(&ip))
+        self.trust_all || self.in_nets(ip)
     }
 
     /// Whether the connection's peer is a trusted proxy, whose forwarding
     /// headers may be passed on.
     pub fn trusts(&self, peer: IpAddr) -> bool {
         self.trusted(peer.to_canonical())
+    }
+
+    /// Whether `"all"` was configured in `trusted_proxies`.
+    pub fn trusts_all(&self) -> bool {
+        self.trust_all
     }
 
     /// The client's address, given the address of the connection's peer.

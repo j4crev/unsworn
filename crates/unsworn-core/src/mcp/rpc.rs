@@ -107,18 +107,26 @@ pub struct Headers {
     pub params: Vec<(String, String)>,
     /// MCP headers whose values aren't valid header text.
     pub invalid: Vec<String>,
+    /// MCP headers that appear more than once.
+    pub repeated: Vec<String>,
 }
 
 impl Headers {
     /// Reads the MCP headers from a request.
     pub fn from_http(headers: &http::HeaderMap) -> Headers {
         let mut out = Headers::default();
-        let mut text = |name: &str, label: &str| match headers.get(name).map(|v| v.to_str()) {
-            None => None,
-            Some(Ok(v)) => Some(v.to_string()),
-            Some(Err(_)) => {
-                out.invalid.push(label.to_string());
-                None
+        let mut text = |name: &str, label: &str| {
+            let mut all = headers.get_all(name).iter();
+            let first = all.next()?;
+            if all.next().is_some() {
+                out.repeated.push(label.to_string());
+            }
+            match first.to_str() {
+                Ok(v) => Some(v.to_string()),
+                Err(_) => {
+                    out.invalid.push(label.to_string());
+                    None
+                }
             }
         };
         let protocol_version = text("mcp-protocol-version", "MCP-Protocol-Version");
@@ -129,6 +137,14 @@ impl Headers {
         out.name = name;
         for (k, v) in headers {
             if k.as_str().starts_with("mcp-param-") {
+                if out
+                    .params
+                    .iter()
+                    .any(|(existing, _)| existing == k.as_str())
+                    && !out.repeated.iter().any(|r| r == k.as_str())
+                {
+                    out.repeated.push(k.as_str().to_string());
+                }
                 match v.to_str() {
                     Ok(v) => out.params.push((k.as_str().to_string(), v.to_string())),
                     Err(_) => out.invalid.push(k.as_str().to_string()),
@@ -303,6 +319,12 @@ pub fn read(body: &[u8], headers: &Headers) -> Result<Message, Rejected> {
             RpcError::mismatch(format!(
                 "Header mismatch: {name} has characters that aren't allowed"
             )),
+        ));
+    }
+    if let Some(name) = headers.repeated.first() {
+        return Err(reject(
+            id,
+            RpcError::mismatch(format!("Header mismatch: {name} appears more than once")),
         ));
     }
 
@@ -665,6 +687,19 @@ pub fn check_param_headers(
     headers: &Headers,
 ) -> Result<(), RpcError> {
     for p in &tool.param_headers {
+        if headers.repeated.iter().any(|r| r == &p.header)
+            || headers
+                .params
+                .iter()
+                .filter(|(k, _)| k == &p.header)
+                .count()
+                > 1
+        {
+            return Err(RpcError::mismatch(format!(
+                "Header mismatch: the Mcp-Param-{} header appears more than once",
+                p.name
+            )));
+        }
         let value = p
             .path
             .iter()

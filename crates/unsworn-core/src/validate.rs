@@ -36,6 +36,10 @@ pub enum Build {
 #[derive(Default)]
 struct Validator(OnceLock<Result<jsonschema::Validator, String>>);
 
+/// Maximum validation errors formatted per check so large invalid arrays
+/// cannot trigger unbounded error-message amplification.
+const MAX_VALIDATION_ERRORS: usize = 64;
+
 impl Validator {
     fn new(schema: &Value, build: Build) -> Result<Arc<Self>, String> {
         let validator = Validator::default();
@@ -50,6 +54,11 @@ impl Validator {
             .get_or_init(|| {
                 jsonschema::options()
                     .should_validate_formats(true)
+                    .with_pattern_options(
+                        jsonschema::PatternOptions::fancy_regex()
+                            .backtrack_limit(10_000)
+                            .size_limit(1 << 20),
+                    )
                     .build(schema)
                     .map_err(|e| format!("invalid JSON Schema: {e}"))
             })
@@ -78,6 +87,7 @@ fn collect_errors(
     };
     validator
         .iter_errors(instance)
+        .take(MAX_VALIDATION_ERRORS)
         .map(|e| {
             let path = e.instance_path().to_string();
             let location = if path.is_empty() || path == "/" {
