@@ -1254,6 +1254,91 @@ impl Project {
         credential_headers(&self.schemes, auth)
     }
 
+    /// The headers that carry credentials for the scheme that authenticated
+    /// this request (falling back to all schemes in `auth`).
+    pub fn active_credential_headers(
+        &self,
+        auth: &AuthReq,
+        active_scheme: Option<&str>,
+    ) -> Vec<String> {
+        if let Some(name) = active_scheme
+            && let Some(s) = self.schemes.get(name)
+        {
+            return vec![scheme_credential_header(s)];
+        }
+        credential_headers(&self.schemes, auth)
+    }
+
+    /// Extracts all canonicalized raw credentials (Bearer tokens and API keys)
+    /// presented in `headers` or `query` according to the project's configured
+    /// auth schemes as well as standard `Authorization` / `X-Api-Key` headers.
+    pub fn presented_credentials(
+        &self,
+        headers: &http::HeaderMap,
+        query: &[(String, String)],
+    ) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut push_unique = |val: &str| {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        };
+
+        for val in headers.get_all(http::header::AUTHORIZATION) {
+            if let Ok(raw) = val.to_str()
+                && let Some((kind, token)) = raw.trim().split_once(char::is_whitespace)
+                && kind.eq_ignore_ascii_case("bearer")
+            {
+                push_unique(token);
+            }
+        }
+        for val in headers.get_all("x-api-key") {
+            if let Ok(raw) = val.to_str() {
+                push_unique(raw);
+            }
+        }
+
+        for scheme in self.schemes.values() {
+            match scheme.as_ref() {
+                Scheme::Jwt(jwt) => {
+                    for val in headers.get_all(jwt.header.as_str()) {
+                        if let Ok(raw) = val.to_str() {
+                            if jwt.header == "authorization" {
+                                if let Some((kind, token)) =
+                                    raw.trim().split_once(char::is_whitespace)
+                                    && kind.eq_ignore_ascii_case("bearer")
+                                {
+                                    push_unique(token);
+                                }
+                            } else {
+                                push_unique(raw);
+                            }
+                        }
+                    }
+                }
+                Scheme::ApiKey(k) => {
+                    if let Some(h) = &k.header {
+                        for val in headers.get_all(h.as_str()) {
+                            if let Ok(raw) = val.to_str() {
+                                push_unique(raw);
+                            }
+                        }
+                    }
+                    if let Some(q) = &k.query {
+                        for (qk, qv) in query {
+                            if qk == q {
+                                push_unique(qv);
+                            }
+                        }
+                    }
+                }
+                Scheme::Webhook(_) => {}
+            }
+        }
+        out
+    }
+
     /// Paths served for OAuth protected-resource metadata, with the document.
     pub fn protected_resource_docs(&self) -> Vec<(String, Value)> {
         let mut out = Vec::new();
@@ -5457,12 +5542,25 @@ impl<'h> Compiler<'h> {
                     .hint("remove `body`, or set `stream_body = false` for this route"),
                 );
                 }
+                let route_cred_headers = credential_headers(&self.schemes, &eff.auth);
                 if let (Some(cache), AuthReq::AnyOf(_)) = (&eff.cache, &eff.auth)
-                    && !rules::cache_separates_users(
-                        cache,
-                        &credential_headers(&self.schemes, &eff.auth),
-                    )
+                    && !rules::cache_separates_users(cache, &route_cred_headers)
                 {
+                    let vary_hint = if !route_cred_headers.is_empty()
+                        && route_cred_headers.iter().all(|h| !h.is_empty())
+                    {
+                        let quoted: Vec<String> = route_cred_headers
+                            .iter()
+                            .map(|h| format!("\"{h}\""))
+                            .collect();
+                        format!(
+                            "add `vary = [{}]` or `key = \"auth.sub\"` to cache per user",
+                            quoted.join(", ")
+                        )
+                    } else {
+                        "add `key = \"auth.sub\"` (or `key = \"auth.key\"`) to cache per user"
+                            .to_string()
+                    };
                     self.diags.push(
                         Diagnostic::warning(
                             format!("{}", r.source),
@@ -5472,7 +5570,7 @@ impl<'h> Compiler<'h> {
                                 r.path
                             ),
                         )
-                        .hint("add `vary = [\"Authorization\"]` or `key = \"auth.sub\"` to cache per user"),
+                        .hint(vary_hint),
                     );
                 }
                 // Static API keys verify as `{type, key}` claims only, so a cache
@@ -5719,17 +5817,22 @@ fn signs_body(schemes: &BTreeMap<String, Arc<Scheme>>, auth: &AuthReq) -> bool {
         .any(|s| matches!(s.as_ref(), Scheme::Webhook(_)))
 }
 
+fn scheme_credential_header(scheme: &Scheme) -> String {
+    match scheme {
+        Scheme::Jwt(j) => j.header.clone(),
+        // A query-only API key has no request header for `vary` to name.
+        Scheme::ApiKey(k) => k.header.clone().unwrap_or_default(),
+        Scheme::Webhook(w) => w.signed.header(),
+    }
+}
+
 fn credential_headers(schemes: &BTreeMap<String, Arc<Scheme>>, auth: &AuthReq) -> Vec<String> {
     let AuthReq::AnyOf(alts) = auth else {
         return Vec::new();
     };
     alts.iter()
         .filter_map(|a| schemes.get(&a.scheme))
-        .filter_map(|s| match s.as_ref() {
-            Scheme::Jwt(j) => Some(j.header.clone()),
-            Scheme::ApiKey(k) => k.header.clone(),
-            Scheme::Webhook(w) => Some(w.signed.header()),
-        })
+        .map(|s| scheme_credential_header(s))
         .collect()
 }
 

@@ -2281,3 +2281,127 @@ fn mcp_tools_as_handlers() {
     let r = mcp_send(&t, "resources/list", None, json!({}));
     assert_eq!(r.json()["error"]["code"], -32601);
 }
+
+#[test]
+fn security_regressions_api_key_cache_and_mcp_guards() {
+    let n = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let n2 = n.clone();
+    let host = TestHost::new()
+        .handler("src/h.ts#whoami", move |req, _| {
+            let call_n = n2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            ok_json(json!({ "call": call_n, "auth": req.context.get("auth") }))
+        })
+        .handler("src/h.ts#org", |req, _| {
+            ok_json(json!({ "path": req.path, "params": req.params }))
+        });
+
+    let cfg = format!(
+        r#"{TS}
+[auth.keys]
+type = "api_key"
+header = "X-API-Key"
+keys = ["alpha-secret-key", "beta-secret-key"]
+
+[[route]]
+path = "/wrong-vary"
+method = "GET"
+handler = "src/h.ts#whoami"
+auth = "keys"
+cache = {{ ttl = "30s", vary = ["Authorization"] }}
+
+[[route]]
+path = "/orgs/{{org}}/info"
+method = "GET"
+handler = "src/h.ts#org"
+auth = "keys"
+mcp = {{ tool = "get_org", description = "Read org" }}
+
+[mcp]
+path = "/mcp"
+name = "sec"
+version = "1.0.0"
+auth = "keys"
+
+[policies.key_match]
+require = {{ "header.x-echo-key" = "auth.key" }}
+
+[[mcp.tool]]
+name = "standalone_guarded"
+description = "Standalone tool with require"
+input = {{ type = "object", properties = {{ x = {{ type = "string", "x-mcp-header" = "X" }} }} }}
+handler = "src/h.ts#whoami"
+use = ["key_match"]
+"#
+    );
+
+    let t = Test::new(&cfg, &["src/h.ts"], host);
+
+    // 1. Varying on Authorization when authenticated by X-API-Key must NOT share cached responses across users.
+    let r1 = t.send(
+        "GET",
+        "/wrong-vary",
+        &[("x-api-key", "alpha-secret-key")],
+        b"",
+    );
+    let r2 = t.send(
+        "GET",
+        "/wrong-vary",
+        &[("x-api-key", "beta-secret-key")],
+        b"",
+    );
+    assert_ne!(r1.json()["call"], r2.json()["call"]);
+    assert_eq!(r1.json()["auth"]["key"], 0);
+    assert_eq!(r2.json()["auth"]["key"], 1);
+
+    // 2. Standalone [[mcp.tool]] enforces its own `require` rules at runtime.
+    let mcp_call = |tool: &str, args: Value, extra_headers: &[(&str, &str)]| {
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": tool,
+                "arguments": args,
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                }
+            }
+        });
+        let mut hdrs = vec![
+            ("content-type", "application/json"),
+            ("x-api-key", "alpha-secret-key"),
+            ("mcp-protocol-version", "2026-07-28"),
+            ("mcp-method", "tools/call"),
+            ("mcp-name", tool),
+        ];
+        hdrs.extend_from_slice(extra_headers);
+        t.send("POST", "/mcp", &hdrs, body.to_string().as_bytes())
+    };
+
+    let denied = mcp_call("standalone_guarded", json!({}), &[("x-echo-key", "999")]);
+    assert_eq!(denied.json()["result"]["isError"], true);
+
+    let allowed = mcp_call("standalone_guarded", json!({}), &[("x-echo-key", "0")]);
+    assert_eq!(allowed.json()["result"]["isError"], json!(null));
+
+    // 3. Duplicate Mcp-Param-* headers are rejected.
+    let dup = mcp_call(
+        "standalone_guarded",
+        json!({"x": "ok"}),
+        &[
+            ("x-echo-key", "0"),
+            ("mcp-param-x", "ok"),
+            ("mcp-param-x", "spoof"),
+        ],
+    );
+    assert_eq!(dup.json()["error"]["code"], -32020);
+
+    // 4. Empty or dot-segment MCP path parameters are rejected instead of collapsing segments.
+    for bad_org in ["", ".", ".."] {
+        let bad = mcp_call("get_org", json!({"org": bad_org}), &[]);
+        assert_eq!(bad.json()["result"]["isError"], true, "org={bad_org:?}");
+    }
+    let ok_org = mcp_call("get_org", json!({"org": "acme"}), &[]);
+    assert_eq!(ok_org.json()["result"]["isError"], json!(null));
+}

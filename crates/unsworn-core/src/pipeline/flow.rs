@@ -588,7 +588,7 @@ async fn prepare<H: Host>(
     let cache_key = eff.cache.as_ref().and_then(|rule| {
         cache_key(
             rule,
-            &ctx.project.credential_headers(&eff.auth),
+            &ctx.project.active_credential_headers(&eff.auth, scheme),
             route.id,
             &method,
             &parts.uri,

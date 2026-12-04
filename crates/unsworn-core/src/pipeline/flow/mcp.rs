@@ -347,6 +347,11 @@ impl ToolCall<'_> {
         {
             return Err(self.rejected(ctx, Rule::Validation, rpc::invalid_arguments(&errors)));
         }
+        if let Some(b) = &tool.binding
+            && let Err(errors) = b.check_path_args(&self.args)
+        {
+            return Err(self.rejected(ctx, Rule::Validation, rpc::invalid_arguments(&errors)));
+        }
         let mut mcp = json!({ "tool": tool.name, "protocol_version": self.msg.protocol_version });
         if let Some(client) = &self.msg.client {
             mcp["client"] = client.clone();
@@ -376,10 +381,10 @@ impl ToolCall<'_> {
                 ..Default::default()
             },
         };
-        // A route offered as a tool keeps its `require` rules, checked
-        // against the request its arguments make. (The endpoint's own
-        // were checked with the request that carried the call.)
-        if tool.binding.is_some()
+        // Enforce `require` rules for both route-bound tools (checked against
+        // the bound request) and standalone `[[mcp.tool]]` definitions (whose
+        // own `require` rules were not checked on the `[mcp]` endpoint).
+        if !eff.require.is_empty()
             && let Some(rule) = unmet(
                 &eff.require,
                 &template.path,

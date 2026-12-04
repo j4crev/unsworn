@@ -25,7 +25,7 @@ use crate::auth::{ApiKeys, JwtKeys, Scheme};
 use crate::config::{
     ListTools, OnError, Protocol, ResponseValidation, StoreBackend, TrailingSlash,
 };
-use crate::policy::{AuthReq, Cors, Effective};
+use crate::policy::{AuthReq, Cors, Effective, IpRules};
 use crate::project::{
     Action, PolicyEntry, Project, RespondBody, Route, Seg, intersect, parse_pattern, probe,
 };
@@ -159,6 +159,10 @@ enum Weigh {
     Limit(u64),
     /// Origins a request may come from. Without the rule, any may.
     Allow(Vec<String>),
+    /// IP allow/deny rules. Widening `allow` or shrinking `deny` lets more in.
+    Ip(IpRules),
+    /// Trusted proxy ranges. Adding proxies or `"all"` trusts more `X-Forwarded-For` senders.
+    Proxies(Vec<String>),
     /// Cross-origin access for browsers. Without the rule, there is none.
     Cors(Cors),
     /// Handlers that run first and may reject the request.
@@ -199,6 +203,12 @@ fn direction(old: Option<&Fact>, new: Option<&Fact>) -> Direction {
         (Some(Weigh::Share(a)), Some(Weigh::Share(b))) => by(b > a, b < a),
         (Some(Weigh::Destination), Some(Weigh::Destination)) => Looser,
         (Some(Weigh::Allow(a)), Some(Weigh::Allow(b))) => by(superset(b, a), superset(a, b)),
+        (Some(Weigh::Ip(a)), Some(Weigh::Ip(b))) => by(ip_wider(b, a), ip_wider(a, b)),
+        (Some(Weigh::Proxies(a)), Some(Weigh::Proxies(b))) => {
+            by(proxies_wider(b, a), proxies_wider(a, b))
+        }
+        (None, Some(Weigh::Proxies(_))) => Looser,
+        (Some(Weigh::Proxies(_)), None) => Tighter,
         (Some(Weigh::Cors(a)), Some(Weigh::Cors(b))) => by(cors_wider(b, a), cors_wider(a, b)),
         (None, Some(Weigh::Cors(_))) => Looser,
         (Some(Weigh::Cors(_)), None) => Tighter,
@@ -225,8 +235,36 @@ impl Weigh {
     fn guards(&self) -> bool {
         matches!(
             self,
-            Weigh::Guard | Weigh::Rate(..) | Weigh::Allow(_) | Weigh::Auth(_)
+            Weigh::Guard | Weigh::Rate(..) | Weigh::Allow(_) | Weigh::Ip(_) | Weigh::Auth(_)
         )
+    }
+}
+
+/// Whether `new` lets every IP in that `old` did, and they differ.
+fn ip_wider(new: &IpRules, old: &IpRules) -> bool {
+    if new == old {
+        return false;
+    }
+    let allow_wider = match (new.allow.is_empty(), old.allow.is_empty()) {
+        (true, _) => true,
+        (false, true) => false,
+        (false, false) => old.allow.iter().all(|a| new.allow.contains(a)),
+    };
+    let deny_shrunk = new.deny.iter().all(|d| old.deny.contains(d));
+    allow_wider && deny_shrunk
+}
+
+fn proxies_wider(new: &[String], old: &[String]) -> bool {
+    if new == old {
+        return false;
+    }
+    let new_all = new.iter().any(|p| p == "all");
+    let old_all = old.iter().any(|p| p == "all");
+    match (new_all, old_all) {
+        (true, false) => true,
+        (false, true) => false,
+        (true, true) => superset(new, old),
+        (false, false) => superset(new, old),
     }
 }
 
@@ -441,7 +479,11 @@ fn server(project: &Project) -> Entry {
         e.plain("trailing_slash", name_of(&s.trailing_slash));
     }
     if !s.trusted_proxies.is_empty() {
-        e.plain("trusted_proxies", s.trusted_proxies.join(", "));
+        e.push(
+            "trusted_proxies",
+            s.trusted_proxies.join(", "),
+            Weigh::Proxies(s.trusted_proxies.clone()),
+        );
     }
     if let Some(admin) = &s.admin_listen {
         e.plain("admin_listen", admin);
@@ -489,7 +531,11 @@ fn scheme(scheme: &Scheme) -> Entry {
                 },
             );
             let algorithms: Vec<String> = j.algorithms.iter().map(|a| format!("{a:?}")).collect();
-            e.plain("algorithms", algorithms.join(", "));
+            e.push(
+                "algorithms",
+                algorithms.join(", "),
+                Weigh::Allow(algorithms),
+            );
             if let Some(issuer) = &j.issuer {
                 e.push("issuer", issuer, Weigh::Guard);
             }
@@ -619,7 +665,7 @@ fn policies(e: &mut Entry, eff: &Effective, project: &Project) {
         if !ip.deny.is_empty() {
             parts.push(format!("deny {}", ip.deny.join(", ")));
         }
-        e.push("ip", parts.join("; "), Weigh::Guard);
+        e.push("ip", parts.join("; "), Weigh::Ip(ip.clone()));
     }
     if let Some(cors) = &eff.cors {
         let mut parts = vec![match &cors.origins {

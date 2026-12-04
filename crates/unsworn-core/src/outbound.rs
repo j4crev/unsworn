@@ -72,7 +72,12 @@ pub fn plan(
 ) -> Result<Planned, (u16, String)> {
     let method = method.to_ascii_uppercase();
     service.allows(&method, path).map_err(|why| (403, why))?;
-    let sets = |name: &str| service.headers.iter().any(|(own, _)| own == name);
+    let sets = |name: &str| {
+        service
+            .headers
+            .iter()
+            .any(|(own, _)| own.eq_ignore_ascii_case(name))
+    };
     let has_trace = sent
         .keys()
         .any(|name| name.eq_ignore_ascii_case(trace::TRACEPARENT))

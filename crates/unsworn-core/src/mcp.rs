@@ -152,6 +152,49 @@ impl RouteBinding {
         }
     }
 
+    /// Validates that path parameter arguments cannot collapse path segments
+    /// (empty strings) or introduce dot-segment traversal (`.` / `..`).
+    pub fn check_path_args(&self, args: &Value) -> Result<(), Vec<crate::validate::FieldError>> {
+        let empty = Map::new();
+        let args = args.as_object().unwrap_or(&empty);
+        let mut errors = Vec::new();
+        for segment in self.pattern.split('/').filter(|s| !s.is_empty()) {
+            let Some(raw_name) = segment.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+                continue;
+            };
+            if let Some(catch_all) = raw_name.strip_prefix('*') {
+                let value = args
+                    .get(catch_all)
+                    .filter(|v| !v.is_null())
+                    .map(text)
+                    .unwrap_or_default();
+                if value.split('/').any(|part| matches!(part, "." | "..")) {
+                    errors.push(crate::validate::FieldError {
+                        location: format!("arguments.{catch_all}"),
+                        message: "path parameter must not contain `.` or `..` segments".into(),
+                    });
+                }
+            } else {
+                let value = args
+                    .get(raw_name)
+                    .filter(|v| !v.is_null())
+                    .map(text)
+                    .unwrap_or_default();
+                if value.is_empty() || matches!(value.as_str(), "." | "..") {
+                    errors.push(crate::validate::FieldError {
+                        location: format!("arguments.{raw_name}"),
+                        message: "path parameter must be non-empty and not `.` or `..`".into(),
+                    });
+                }
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+
     /// Splits validated arguments into path parameters, query parameters
     /// and a body. Query defaults apply as they would for a REST request.
     pub fn bind(&self, args: &Value) -> BoundRequest {
@@ -163,6 +206,12 @@ impl RouteBinding {
                 params.insert(name.clone(), v.clone());
             }
         }
+        let encode_segment = |seg: &str| match seg {
+            "" => "%00".to_string(),
+            "." => "%2E".to_string(),
+            ".." => "%2E%2E".to_string(),
+            other => percent_encode(other),
+        };
         let mut path = String::new();
         for segment in self.pattern.split('/').filter(|s| !s.is_empty()) {
             path.push('/');
@@ -170,12 +219,16 @@ impl RouteBinding {
             match name {
                 Some(name) if name.starts_with('*') => {
                     let value = params.get(&name[1..]).map(text).unwrap_or_default();
-                    let parts: Vec<String> = value.split('/').map(percent_encode).collect();
+                    let parts: Vec<String> = value
+                        .split('/')
+                        .filter(|s| !s.is_empty())
+                        .map(encode_segment)
+                        .collect();
                     path.push_str(&parts.join("/"));
                 }
                 Some(name) => {
                     let value = params.get(name).map(text).unwrap_or_default();
-                    path.push_str(&percent_encode(&value));
+                    path.push_str(&encode_segment(&value));
                 }
                 None => path.push_str(segment),
             }
