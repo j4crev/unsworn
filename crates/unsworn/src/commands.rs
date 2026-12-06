@@ -47,6 +47,7 @@ pub async fn check(
                 socket_dir: sockets.path().to_path_buf(),
                 log_tap: None,
                 withheld_env: Vec::new(),
+                dev_env: std::collections::BTreeMap::new(),
                 telemetry: None,
                 dimedb: None,
             },

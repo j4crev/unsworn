@@ -370,12 +370,21 @@ fn plan(project: &Project, config_text: &str, look: &dyn Look, unsworn: String) 
         .then(|| python_install(look));
 
     let mut env = BTreeSet::new();
-    let mut rest = config_text;
-    while let Some(start) = rest.find("{env.") {
-        let after = &rest[start + 5..];
-        let Some(end) = after.find('}') else { break };
-        env.insert(after[..end].to_string());
-        rest = &after[end..];
+    for line in config_text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        let mut rest = line;
+        while let Some(start) = rest.find("{env.") {
+            let after = &rest[start + 5..];
+            let Some(end) = after.find('}') else { break };
+            let (name, _) = unsworn_core::project::parse_env_expr(&after[..end]);
+            if !name.is_empty() {
+                env.insert(name.to_string());
+            }
+            rest = &after[end + 1..];
+        }
     }
     Image {
         config: project.config_file.clone(),

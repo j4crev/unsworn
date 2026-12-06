@@ -2556,3 +2556,199 @@ fn telemetry_over_plain_http_warns_unless_it_stays_here() {
     assert!(compiled.project.is_some());
     assert_eq!(compiled.diagnostics, []);
 }
+
+#[test]
+fn env_default_value_syntax() {
+    let cfg = r#"
+[server]
+listen = "{env.LISTEN:-127.0.0.1:9000}"
+
+[auth.jwt]
+type = "jwt"
+secret = "{env.JWT_SECRET:-dev-only-secret-with-at-least-32-bytes!!}"
+
+[outbound.api]
+url = "{env.API_URL:-https://api.example.com:8443/v1}"
+headers = { "X-Tag" = "{env.TAG:-}" }
+
+[[route]]
+path = "/ping"
+method = "GET"
+auth = "none"
+respond = { status = 200, text = "env={env.APP_ENV:-dev}" }
+"#;
+    // Unset -> defaults apply, secret_env records bare variable name only.
+    let host = MemHost::with(&[("unsworn.toml", cfg)]);
+    let compiled = compile(&host, "unsworn.toml");
+    assert_eq!(compiled.diagnostics, []);
+    let p = compiled.project.expect("project");
+    assert_eq!(p.server.listen, "127.0.0.1:9000");
+    assert_eq!(p.secret_env, vec!["JWT_SECRET", "TAG"]);
+    assert_eq!(p.outbound["api"].url, "https://api.example.com:8443/v1");
+    assert_eq!(p.outbound["api"].headers, vec![("x-tag".into(), "".into())]);
+    assert!(matches!(
+        &p.routes[0].action,
+        Action::Respond {
+            body: RespondBody::Text(t),
+            ..
+        } if t == "env=dev"
+    ));
+
+    // Empty env var triggers `:-` default, non-empty overrides it.
+    let mut host = MemHost::with(&[("unsworn.toml", cfg)]);
+    host.env.insert("LISTEN".into(), "".into());
+    host.env.insert("APP_ENV".into(), "staging".into());
+    host.env
+        .insert("API_URL".into(), "https://override.example".into());
+    let p = compile(&host, "unsworn.toml").project.expect("project");
+    assert_eq!(p.server.listen, "127.0.0.1:9000");
+    assert_eq!(p.outbound["api"].url, "https://override.example");
+    assert!(matches!(
+        &p.routes[0].action,
+        Action::Respond {
+            body: RespondBody::Text(t),
+            ..
+        } if t == "env=staging"
+    ));
+
+    // Empty variable name fails loudly.
+    let bad = "[[route]]\npath = \"/x\"\nmethod = \"GET\"\nrespond = { status = 200, text = \"{env.:-oops}\" }\n";
+    let compiled = compile(&MemHost::with(&[("unsworn.toml", bad)]), "unsworn.toml");
+    assert!(compiled.project.is_none());
+    assert!(
+        compiled
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("empty environment variable name")),
+        "{:?}",
+        compiled.diagnostics
+    );
+}
+
+#[test]
+fn env_expanded_allowlist_fields_and_symbolic() {
+    let cfg = r#"
+[server]
+listen = "{env.LISTEN}"
+admin_listen = "{env.ADMIN_LISTEN}"
+trusted_proxies = ["{env.PROXY_CIDR}"]
+
+[server.tls]
+cert = "{env.TLS_CERT}"
+key = "{env.TLS_KEY}"
+
+[store]
+backend = "memory"
+prefix = "{env.STORE_PREFIX}"
+
+[outbound.otlp]
+url = "https://otlp.example"
+methods = ["POST"]
+paths = ["/v1/traces"]
+
+[telemetry]
+outbound = "otlp"
+service_name = "{env.OTEL_SVC}"
+
+[defaults]
+cors = { origins = ["{env.CORS_ORIGIN}"] }
+origin = { allow = ["{env.ALLOWED_ORIGIN}"] }
+ip = { allow = ["{env.ALLOW_IP}"], deny = ["{env.DENY_IP}"] }
+response_headers = { set = { "X-Env" = "{env.ENV_NAME}" } }
+
+[[route]]
+path = "/go"
+method = "GET"
+host = "{env.ROUTE_HOST}"
+redirect = { to = "{env.REDIRECT_TO}", status = 302 }
+
+[[route]]
+path = "/assets/{*rest}"
+method = "GET"
+static = { dir = "{env.STATIC_DIR}" }
+"#;
+    // Symbolic compile passes with no env vars set and no TLS/static files on disk.
+    let host_sym = MemHost::with(&[("unsworn.toml", cfg)]);
+    let sym = compile_symbolic(&host_sym, "unsworn.toml");
+    assert!(sym.project.is_some(), "{:?}", sym.diagnostics);
+
+    // Concrete compile resolves every field cleanly.
+    let mut host = MemHost::with(&[
+        ("unsworn.toml", cfg),
+        ("certs/cert.pem", "CERT"),
+        ("certs/key.pem", "KEY"),
+        ("public/index.html", "hi"),
+    ]);
+    for (k, v) in [
+        ("LISTEN", "127.0.0.1:8081"),
+        ("ADMIN_LISTEN", "127.0.0.1:9091"),
+        ("PROXY_CIDR", "10.0.0.0/8"),
+        ("TLS_CERT", "certs/cert.pem"),
+        ("TLS_KEY", "certs/key.pem"),
+        ("STORE_PREFIX", "prod:"),
+        ("OTEL_SVC", "billing-api"),
+        ("CORS_ORIGIN", "https://app.example"),
+        ("ALLOWED_ORIGIN", "https://app.example"),
+        ("ALLOW_IP", "10.0.0.0/8"),
+        ("DENY_IP", "10.0.0.5"),
+        ("ENV_NAME", "prod"),
+        ("ROUTE_HOST", "API.EXAMPLE"),
+        ("REDIRECT_TO", "https://new.example"),
+        ("STATIC_DIR", "public"),
+    ] {
+        host.env.insert(k.into(), v.into());
+    }
+    let compiled = compile(&host, "unsworn.toml");
+    assert_eq!(compiled.diagnostics, []);
+    let p = compiled.project.expect("project");
+    assert_eq!(p.server.listen, "127.0.0.1:8081");
+    assert_eq!(p.server.admin_listen.as_deref(), Some("127.0.0.1:9091"));
+    assert_eq!(p.server.trusted_proxies, vec!["10.0.0.0/8"]);
+    assert_eq!(
+        p.server.tls,
+        Some(("certs/cert.pem".into(), "certs/key.pem".into()))
+    );
+    assert_eq!(p.store.prefix, "prod:");
+    assert_eq!(
+        p.telemetry.as_ref().and_then(|t| t.service_name.as_deref()),
+        Some("billing-api")
+    );
+    assert_eq!(p.routes[0].host.as_deref(), Some("api.example"));
+    assert!(matches!(
+        &p.routes[0].action,
+        Action::Redirect { to, status: 302 } if to == "https://new.example"
+    ));
+    assert!(matches!(
+        &p.routes[1].action,
+        Action::Static { dir, .. } if dir == "public"
+    ));
+}
+
+#[test]
+fn env_rejected_in_unsupported_fields() {
+    let cfg = r#"
+[runtimes.py]
+extensions = [".py"]
+command = "{env.PY_CMD}"
+
+[[route]]
+path = "/{env.SEGMENT}"
+method = "GET"
+respond = { status = 200, json = { nested = "{env.NOPE}" } }
+"#;
+    let host = MemHost::with(&[("unsworn.toml", cfg)]);
+    let compiled = compile(&host, "unsworn.toml");
+    assert!(compiled.project.is_none());
+    let locs: Vec<&str> = compiled
+        .diagnostics
+        .iter()
+        .filter(|d| d.message.contains("isn't supported in this field"))
+        .map(|d| d.location.as_str())
+        .collect();
+    assert!(locs.contains(&"[runtimes.py].command"), "{locs:?}");
+    assert!(locs.contains(&"[[route]][1].path"), "{locs:?}");
+    assert!(
+        locs.contains(&"[[route]][1].respond.json.nested"),
+        "{locs:?}"
+    );
+}

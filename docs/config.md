@@ -772,33 +772,38 @@ invocations, so telemetry can arrive late or be lost there.
 
 ### `{env.NAME}`
 
-Values in the string fields below can include `{env.NAME}`, replaced with the
-environment variable `NAME` when the config loads:
+Values in the string fields below can include `{env.NAME}` (required) or
+`{env.NAME:-default}` (falls back to `default` when `NAME` is unset or empty),
+replaced when the config loads:
 
-- **`[auth.*]`:** JWT `url`/`jwks_url`, `secret`, `issuer`, `audience`; API key `keys`, `url`, `headers.*`; webhook `secret`
-- **`[store]`:** `url`, `token`
+- **`[server]`:** `listen`, `admin_listen`, `trusted_proxies`, `tls.cert`, `tls.key`
+- **`[auth.*]`:** JWT `url`/`jwks_url`, `secret`, `public_key`, `issuer`, `audience`, `protected_resource` (`resource`, `authorization_servers`, `resource_name`); API key `keys`, `url`, `headers.*`; webhook `secret`
+- **`[store]`:** `url`, `token`, `prefix`
 - **`[outbound.*]`:** `url`, `headers.*`
+- **`[telemetry]`:** `service_name`
 - **`[runtimes.*]`:** `env.*` values
-- **`[[route]]` and `[mcp]`:** `proxy` / `proxy.upstreams`
-- **`[dimedb]`:** `url`, `urls`, `headers.*`, `http_token`, `cluster.listen`, `cluster.auth_token`, `cluster.peers[].addr`, `cluster.peers[].url`
+- **`[defaults]`, `[policies.*]`, `[[route]]`, `[mcp]`:** `cors.origins`, `origin.allow`, `ip.allow`, `ip.deny`, `response_headers.set` values
+- **`[[route]]` and `[mcp]`:** `proxy` / `proxy.upstreams`, `host`, `redirect.to`, `respond.text`, `respond.headers` values, `static.dir`
+- **`[dimedb]`:** `dir`, `url`, `urls`, `headers.*`, `http_token`, `cluster.listen`, `cluster.auth_token`, `cluster.peers[].addr`, `cluster.peers[].url`
 
-A missing variable is an error.
+A missing variable without `:-default` is an error.
 
-> **Syntax and scope:** Use `{env.NAME}` (not `$NAME` or `${NAME}`). There is no default-value fallback syntax (like `${NAME:-default}`), and substitution runs after TOML/YAML parsing on the fields listed above only. Non-string fields (numbers, booleans, durations) cannot use `{env.NAME}`, and `{env.NAME}` placed in any other string field (such as `[server].listen`, `cors.origins`, `origin.allow`, `ip`, or `response_headers`) is left as a literal string rather than expanded.
+> **Syntax and validation:** Use `{env.NAME}` or `{env.NAME:-default}` (not `$NAME` or `${NAME}`). Substitution runs after TOML/YAML parsing on the string fields listed above; non-string fields (numbers, booleans, durations) cannot use `{env.*}`, and writing `{env.*}` in an unsupported string field fails config validation rather than silently treating it as a literal.
 
 #### Supplying environment variables (`.env` files)
 
-Unsworn reads variables from the process environment (or the platform's runtime bindings on Cloudflare, Vercel, and Netlify). It does **not** automatically load `.env` files, and excludes `.env` / `.env.*` from container images and static routes.
+In production (`unsworn serve`, containers, and serverless targets), Unsworn reads variables from the process environment or platform runtime bindings and does **not** load `.env` files (and excludes `.env` / `.env.*` from container images and static routes).
 
-- **Local development:** Export variables in your shell, pass them inline, or load a `.env` file before invoking `unsworn`:
+- **Local development (`unsworn dev`):** Automatically loads `.env` from the project directory when present (and reloads it on save). Real process environment variables always take precedence over `.env`, and secrets referenced by Unsworn are still withheld from workers. Pass `--env-file <path>` to load a different file, or `--no-env-file` to disable `.env` loading.
+- **Shell / `serve` / `check`:** Export variables in your shell, pass them inline, or source a `.env` file first:
 
   ```sh
   # Inline
-  JWT_SECRET=dev-secret unsworn dev
+  JWT_SECRET=dev-secret unsworn check
 
   # From a local .env file (bash/zsh)
   set -a && source .env && set +a
-  unsworn dev
+  unsworn serve
   ```
 
 - **Containers / VPS:** Pass variables at runtime with `docker run --env-file .env ...` (or `-e VAR=...`) or systemd's `EnvironmentFile=`.

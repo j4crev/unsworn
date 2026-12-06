@@ -63,6 +63,7 @@ pub struct Shared {
     pub dev: bool,
     build: bool,
     pub root: PathBuf,
+    env_file: load::EnvFile,
     request_ids: AtomicU64,
     /// `<process id>-`, in hex, which every generated request id starts with.
     request_id_prefix: String,
@@ -95,8 +96,11 @@ pub struct ServeOptions {
     /// off for deployments that ship prebuilt workers.
     pub build: bool,
     pub listen: Option<String>,
+    /// Optional `.env` file loaded in `dev` mode.
+    pub env_file: load::EnvFile,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_generation(
     project: Project,
     keys: &Arc<KeyCache>,
@@ -108,6 +112,7 @@ fn make_generation(
     exporter: &Exporter,
     client: &HttpClient,
     previous_dimedb: Option<&Arc<DimeBackend>>,
+    dev_env: std::collections::BTreeMap<String, String>,
 ) -> Result<Generation, String> {
     let client_ip = ClientIp::new(&project.server.trusted_proxies)?;
     let dir = socket_dir.join(format!("g{generation}"));
@@ -131,6 +136,7 @@ fn make_generation(
             socket_dir: dir,
             log_tap: None,
             withheld_env: Vec::new(),
+            dev_env,
             telemetry: telemetry.clone(),
             dimedb: dimedb.clone(),
         },
@@ -174,7 +180,15 @@ async fn warm_up(generation: &Generation, dev: bool) -> Result<(), Vec<String>> 
 
 pub async fn run(opts: ServeOptions) -> Result<(), String> {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let compiled = load::load(&opts.root, &opts.config);
+    let (loaded_env_path, dev_env) = load::load_dev_env(&opts.root, &opts.env_file)?;
+    if let Some(ref p) = loaded_env_path {
+        tracing::info!(
+            file = %p.display(),
+            vars = dev_env.len(),
+            "loaded dev environment file"
+        );
+    }
+    let compiled = load::load_with_env(&opts.root, &opts.config, dev_env.clone());
     let errors = load::print_diagnostics(&compiled.diagnostics);
     let Some(mut project) = compiled.project else {
         return Err(format!("{errors} error(s) in the project"));
@@ -204,6 +218,7 @@ pub async fn run(opts: ServeOptions) -> Result<(), String> {
         &exporter,
         &client,
         None,
+        dev_env,
     )?;
     if let Err(errors) = warm_up(&generation, opts.dev).await {
         for e in &errors {
@@ -231,6 +246,7 @@ pub async fn run(opts: ServeOptions) -> Result<(), String> {
         dev: opts.dev,
         build: opts.build,
         root: opts.root.clone(),
+        env_file: opts.env_file,
         request_ids: AtomicU64::new(1),
         request_id_prefix: format!("{:x}-", std::process::id()),
         generations: AtomicU64::new(1),
@@ -640,7 +656,14 @@ fn write_types(root: &std::path::Path, project: &unsworn_core::Project) {
 
 /// Reloads the project. Keeps the current one if the new one has errors.
 async fn reload(shared: &Arc<Shared>, config: &str) {
-    let compiled = load::load(&shared.root, config);
+    let dev_env = match load::load_dev_env(&shared.root, &shared.env_file) {
+        Ok((_, vars)) => vars,
+        Err(e) => {
+            tracing::error!("reload failed: {e}; still serving the previous version");
+            return;
+        }
+    };
+    let compiled = load::load_with_env(&shared.root, config, dev_env.clone());
     let errors = load::print_diagnostics(&compiled.diagnostics);
     let Some(mut project) = compiled.project else {
         tracing::error!("reload failed with {errors} error(s); still serving the previous version");
@@ -663,6 +686,7 @@ async fn reload(shared: &Arc<Shared>, config: &str) {
         &shared.exporter,
         &shared.client,
         current.dimedb.as_ref(),
+        dev_env,
     ) {
         Ok(g) => g,
         Err(e) => {
@@ -786,6 +810,12 @@ fn spawn_watcher(shared: Arc<Shared>, config: String) {
     if let Err(e) = watcher.watch(&root, RecursiveMode::Recursive) {
         tracing::warn!("can't watch {}: {e}", root.display());
         return;
+    }
+    if let Some(env_path) = shared.env_file.resolve_path(&root)
+        && !env_path.starts_with(&root)
+        && env_path.exists()
+    {
+        let _ = watcher.watch(&env_path, RecursiveMode::NonRecursive);
     }
     tokio::spawn(async move {
         let _watcher = watcher;
