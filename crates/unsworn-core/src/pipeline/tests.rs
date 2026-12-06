@@ -2405,3 +2405,355 @@ use = ["key_match"]
     let ok_org = mcp_call("get_org", json!({"org": "acme"}), &[]);
     assert_eq!(ok_org.json()["result"]["isError"], json!(null));
 }
+
+#[test]
+fn mcp_legacy_streamable_http_enforces_all_policies() {
+    let host = TestHost::new()
+        .handler("tools/t.ts#weather", |req, _| {
+            ok_json(json!({
+                "city": req.json.as_ref().unwrap().to_value()["city"],
+                "mcp": req.context["mcp"],
+                "auth": req.context.get("auth"),
+            }))
+        })
+        .handler("tools/t.ts#admin", |req, _| {
+            ok_json(json!({ "ok": true, "mcp": req.context["mcp"] }))
+        });
+
+    let cfg = format!(
+        r#"{TS}
+[auth.oauth]
+type = "jwt"
+secret = "test-secret"
+audience = "https://api.example.com/mcp"
+
+[mcp]
+name = "legacy-test"
+version = "2.1.0"
+instructions = "Use weather to check cities."
+auth = {{ scheme = "oauth", scopes = ["tools:read"] }}
+origin = {{ allow = ["https://app.example.com"] }}
+
+[[mcp.tool]]
+name = "weather"
+description = "Weather for a city"
+input = {{ type = "object", required = ["city"], properties = {{ city = {{ type = "string", "x-mcp-header" = "City" }} }} }}
+handler = "tools/t.ts#weather"
+rate_limit = {{ requests = 2, per = "1m" }}
+
+[[mcp.tool]]
+name = "admin_action"
+description = "Needs admin scope"
+handler = "tools/t.ts#admin"
+auth = {{ scheme = "oauth", scopes = ["admin:write"] }}
+"#
+    );
+    let t = Test::new(&cfg, &["tools/t.ts"], host);
+
+    let make_jwt = |scope: &str| {
+        use base64::Engine as _;
+        use hmac::{Hmac, KeyInit as _, Mac as _};
+        use sha2::Sha256;
+        let enc = |v: &Value| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(v).unwrap())
+        };
+        let head = enc(&json!({"alg": "HS256", "typ": "JWT"}));
+        let body = enc(&json!({
+            "sub": "u1",
+            "aud": "https://api.example.com/mcp",
+            "scope": scope,
+            "exp": 4_102_444_800u64,
+        }));
+        let mut mac = Hmac::<Sha256>::new_from_slice(b"test-secret").unwrap();
+        mac.update(format!("{head}.{body}").as_bytes());
+        let sig =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+        format!("Bearer {head}.{body}.{sig}")
+    };
+
+    let read_tok = make_jwt("tools:read");
+    let admin_tok = make_jwt("tools:read admin:write");
+
+    // Origin allowlist still enforced on legacy requests.
+    let init_body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": { "name": "cursor", "version": "0.50" }
+        }
+    });
+    let bad_origin = t.send(
+        "POST",
+        "/mcp",
+        &[
+            ("authorization", read_tok.as_str()),
+            ("origin", "https://evil.example"),
+            ("content-type", "application/json"),
+        ],
+        init_body.to_string().as_bytes(),
+    );
+    assert_eq!(bad_origin.status, StatusCode::FORBIDDEN);
+
+    // Unauthenticated legacy initialize gets 401.
+    let no_auth = t.send(
+        "POST",
+        "/mcp",
+        &[("content-type", "application/json")],
+        init_body.to_string().as_bytes(),
+    );
+    assert_eq!(no_auth.status, StatusCode::UNAUTHORIZED);
+
+    // 1. Stateless initialize echoes supported legacy versions without 2026-07-28 wrappers.
+    for ver in ["2025-11-25", "2025-06-18", "2025-03-26"] {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": ver, "capabilities": {} }
+        });
+        let r = t.send(
+            "POST",
+            "/mcp",
+            &[
+                ("authorization", read_tok.as_str()),
+                ("content-type", "application/json"),
+            ],
+            req.to_string().as_bytes(),
+        );
+        assert_eq!(r.status, StatusCode::OK);
+        let j = r.json();
+        assert_eq!(j["result"]["protocolVersion"], ver);
+        assert_eq!(j["result"]["capabilities"], json!({"tools": {}}));
+        assert_eq!(
+            j["result"]["serverInfo"],
+            json!({"name": "legacy-test", "version": "2.1.0"})
+        );
+        assert_eq!(j["result"]["instructions"], "Use weather to check cities.");
+        assert!(j["result"].get("resultType").is_none());
+        assert!(j["result"].get("_meta").is_none());
+    }
+
+    // 2. notifications/initialized returns 202 Accepted (with or without MCP-Protocol-Version).
+    let initialized = br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+    let r = t.send(
+        "POST",
+        "/mcp",
+        &[
+            ("authorization", read_tok.as_str()),
+            ("mcp-protocol-version", "2025-11-25"),
+            ("content-type", "application/json"),
+        ],
+        initialized,
+    );
+    assert_eq!(r.status, StatusCode::ACCEPTED);
+    let r = t.send(
+        "POST",
+        "/mcp",
+        &[
+            ("authorization", read_tok.as_str()),
+            ("content-type", "application/json"),
+        ],
+        initialized,
+    );
+    assert_eq!(r.status, StatusCode::ACCEPTED);
+
+    // 3. ping returns empty `{}` result in legacy mode.
+    let r = t.send(
+        "POST",
+        "/mcp",
+        &[
+            ("authorization", read_tok.as_str()),
+            ("mcp-protocol-version", "2025-11-25"),
+            ("content-type", "application/json"),
+        ],
+        br#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#,
+    );
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.json(), json!({"jsonrpc": "2.0", "id": 2, "result": {}}));
+
+    // 4. tools/list respects scope filtering and omits 2026-07-28 cache fields.
+    let list_req = br#"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}"#;
+    let r_read = t.send(
+        "POST",
+        "/mcp",
+        &[
+            ("authorization", read_tok.as_str()),
+            ("mcp-protocol-version", "2025-06-18"),
+            ("content-type", "application/json"),
+        ],
+        list_req,
+    );
+    assert_eq!(r_read.status, StatusCode::OK);
+    let j = r_read.json();
+    assert_eq!(j["result"]["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(j["result"]["tools"][0]["name"], "weather");
+    assert!(j["result"].get("resultType").is_none());
+    assert!(j["result"].get("cacheScope").is_none());
+
+    let r_admin = t.send(
+        "POST",
+        "/mcp",
+        &[
+            ("authorization", admin_tok.as_str()),
+            ("content-type", "application/json"),
+        ],
+        list_req,
+    );
+    assert_eq!(
+        r_admin.json()["result"]["tools"].as_array().unwrap().len(),
+        2
+    );
+
+    // 5. tools/call works without Mcp-Method / Mcp-Name / Mcp-Param-* / _meta,
+    //    sets context.mcp.protocol_version, and enforces input schema + rate limit + scopes.
+    let call_weather = json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": { "name": "weather", "arguments": { "city": "Lisbon" } }
+    });
+    let r = t.send(
+        "POST",
+        "/mcp",
+        &[
+            ("authorization", read_tok.as_str()),
+            ("mcp-protocol-version", "2025-11-25"),
+            ("content-type", "application/json"),
+        ],
+        call_weather.to_string().as_bytes(),
+    );
+    assert_eq!(r.status, StatusCode::OK);
+    let j = r.json();
+    assert!(j["result"].get("resultType").is_none());
+    assert_eq!(j["result"]["structuredContent"]["city"], "Lisbon");
+    assert_eq!(
+        j["result"]["structuredContent"]["mcp"]["protocol_version"],
+        "2025-11-25"
+    );
+
+    // 2025-03-26 client (no MCP-Protocol-Version header at all).
+    let r = t.send(
+        "POST",
+        "/mcp",
+        &[
+            ("authorization", read_tok.as_str()),
+            ("content-type", "application/json"),
+        ],
+        call_weather.to_string().as_bytes(),
+    );
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(
+        r.json()["result"]["structuredContent"]["mcp"]["protocol_version"],
+        "2025-03-26"
+    );
+
+    // Third call trips per-tool rate limit (limit is 2/min).
+    let r = t.send(
+        "POST",
+        "/mcp",
+        &[
+            ("authorization", read_tok.as_str()),
+            ("mcp-protocol-version", "2025-11-25"),
+            ("content-type", "application/json"),
+        ],
+        call_weather.to_string().as_bytes(),
+    );
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.json()["result"]["isError"], true);
+    assert!(r.json()["result"].get("resultType").is_none());
+    assert!(
+        r.json()["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Rate limit exceeded")
+    );
+
+    // Missing required argument fails input validation as a legacy tool error.
+    let bad_args = br#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"weather","arguments":{}}}"#;
+    let r = t.send(
+        "POST",
+        "/mcp",
+        &[
+            ("authorization", admin_tok.as_str()),
+            ("mcp-protocol-version", "2025-11-25"),
+            ("content-type", "application/json"),
+        ],
+        bad_args,
+    );
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.json()["result"]["isError"], true);
+
+    // Per-tool OAuth scope check returns 403 insufficient_scope.
+    let call_admin = br#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"admin_action","arguments":{}}}"#;
+    let r = t.send(
+        "POST",
+        "/mcp",
+        &[
+            ("authorization", read_tok.as_str()),
+            ("mcp-protocol-version", "2025-11-25"),
+            ("content-type", "application/json"),
+        ],
+        call_admin,
+    );
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+
+    // With admin scope it succeeds.
+    let r = t.send(
+        "POST",
+        "/mcp",
+        &[
+            ("authorization", admin_tok.as_str()),
+            ("mcp-protocol-version", "2025-11-25"),
+            ("content-type", "application/json"),
+        ],
+        call_admin,
+    );
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.json()["result"]["structuredContent"]["ok"], true);
+
+    // Mismatched Mcp-Param-* header on a legacy call is still rejected with 400 -32020.
+    let r = t.send(
+        "POST",
+        "/mcp",
+        &[
+            ("authorization", read_tok.as_str()),
+            ("mcp-protocol-version", "2025-11-25"),
+            ("mcp-param-city", "Porto"),
+            ("content-type", "application/json"),
+        ],
+        call_weather.to_string().as_bytes(),
+    );
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_eq!(r.json()["error"]["code"], -32020);
+
+    // Unknown method and unknown tool return HTTP 200 with JSON-RPC error in legacy mode
+    // (avoiding HTTP 404 which Streamable HTTP clients interpret as session expiry).
+    let r = t.send(
+        "POST",
+        "/mcp",
+        &[
+            ("authorization", read_tok.as_str()),
+            ("mcp-protocol-version", "2025-11-25"),
+            ("content-type", "application/json"),
+        ],
+        br#"{"jsonrpc":"2.0","id":7,"method":"resources/list"}"#,
+    );
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.json()["error"]["code"], -32601);
+
+    let r = t.send(
+        "POST",
+        "/mcp",
+        &[
+            ("authorization", read_tok.as_str()),
+            ("mcp-protocol-version", "2025-11-25"),
+            ("content-type", "application/json"),
+        ],
+        br#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"nope"}}"#,
+    );
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.json()["error"]["code"], -32602);
+}

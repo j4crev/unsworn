@@ -2074,7 +2074,7 @@ before = ["src/mcp.py#tenant"]
     assert_eq!(rpc_code(&r), -32022);
     assert_eq!(
         r.json()["error"]["data"]["supported"],
-        json!(["2026-07-28"])
+        json!(["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"])
     );
     let body = mcp_body(
         "tools/call",
@@ -2284,7 +2284,10 @@ timeout = "500ms"
 
     // Discovery.
     let d = result(&send(&read, "server/discover", None, json!({}), &[]));
-    assert_eq!(d["supportedVersions"], json!(["2026-07-28"]));
+    assert_eq!(
+        d["supportedVersions"],
+        json!(["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"])
+    );
     assert_eq!(d["capabilities"], json!({"tools": {}}));
     assert_eq!(d["instructions"], "Tools for tests.");
     assert_eq!(
@@ -2426,6 +2429,177 @@ timeout = "500ms"
         error_text(&call(&read, "slow", json!({}), &[])),
         "The tool didn't finish within 0.5s."
     );
+}
+
+#[test]
+fn mcp_legacy_streamable_http() {
+    if !needs_python() {
+        return;
+    }
+    let cfg = format!(
+        r#"{PY}
+[auth.oauth]
+type = "jwt"
+secret = "test-secret"
+audience = "https://api.example.com/mcp"
+
+[mcp]
+name = "acme-tools"
+version = "2.0.0"
+instructions = "Legacy Streamable HTTP test."
+auth = {{ scheme = "oauth", scopes = ["tools:read"] }}
+origin = {{ allow = ["https://claude.ai"] }}
+
+[[mcp.tool]]
+name = "get_forecast"
+description = "Echoes the call"
+input = {{ type = "object", required = ["city"], properties = {{ city = {{ type = "string" }} }} }}
+handler = "tools/t.py#echo"
+
+[[mcp.tool]]
+name = "create_invoice"
+description = "Needs billing:write"
+input = {{ type = "object" }}
+handler = "tools/t.py#echo"
+auth = {{ scheme = "oauth", scopes = ["billing:write"] }}
+"#
+    );
+    let p = Project::new(&[
+        ("unsworn.toml", &cfg),
+        ("worker.py", ECHO_WORKER),
+        ("tools/t.py", ""),
+    ]);
+    let s = p.serve();
+
+    let read = mcp_token("tools:read");
+    let both = mcp_token("tools:read billing:write");
+    let post = |token: &str, extra: &[(&str, &str)], body: &serde_json::Value| {
+        let mut headers = vec![
+            ("authorization", token),
+            ("content-type", "application/json"),
+            ("accept", "application/json, text/event-stream"),
+        ];
+        headers.extend_from_slice(extra);
+        let bytes = serde_json::to_vec(body).unwrap();
+        s.request("POST", "/mcp", &headers, &bytes)
+    };
+
+    // 1. Stateless initialize handshake (no MCP-Protocol-Version, Mcp-Method, or _meta).
+    for ver in ["2025-11-25", "2025-06-18", "2025-03-26"] {
+        let r = post(
+            &read,
+            &[],
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": ver,
+                    "capabilities": {},
+                    "clientInfo": {"name": "t3-code", "version": "1.0"}
+                }
+            }),
+        );
+        assert_eq!(r.status, 200, "{}", r.text());
+        let j = r.json();
+        assert_eq!(j["result"]["protocolVersion"], ver);
+        assert_eq!(j["result"]["capabilities"], json!({"tools": {}}));
+        assert_eq!(
+            j["result"]["serverInfo"],
+            json!({"name": "acme-tools", "version": "2.0.0"})
+        );
+        assert_eq!(j["result"]["instructions"], "Legacy Streamable HTTP test.");
+        assert!(j["result"].get("resultType").is_none());
+    }
+
+    // 2. notifications/initialized -> 202 Accepted.
+    let r = post(
+        &read,
+        &[("mcp-protocol-version", "2025-11-25")],
+        &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+    );
+    assert_eq!(r.status, 202, "{}", r.text());
+
+    // 3. ping -> {}.
+    let r = post(
+        &read,
+        &[("mcp-protocol-version", "2025-11-25")],
+        &json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}),
+    );
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(r.json()["result"], json!({}));
+
+    // 4. tools/list enforces scope filtering.
+    let r = post(
+        &read,
+        &[("mcp-protocol-version", "2025-11-25")],
+        &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}}),
+    );
+    assert_eq!(r.status, 200, "{}", r.text());
+    let tools = r.json()["result"]["tools"].as_array().unwrap().clone();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["name"], "get_forecast");
+
+    // 5. tools/call runs through the exact same auth, Origin, and schema checks.
+    let r = post(
+        &read,
+        &[("mcp-protocol-version", "2025-11-25")],
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {"name": "get_forecast", "arguments": {"city": "Lisbon"}}
+        }),
+    );
+    assert_eq!(r.status, 200, "{}", r.text());
+    let sc = &r.json()["result"]["structuredContent"];
+    assert_eq!(sc["json"], json!({"city": "Lisbon"}));
+    assert_eq!(sc["context"]["mcp"]["tool"], "get_forecast");
+    assert_eq!(sc["context"]["mcp"]["protocol_version"], "2025-11-25");
+
+    // Scope check: 403 insufficient_scope for read-only token, 200 for full token.
+    let r = post(
+        &read,
+        &[("mcp-protocol-version", "2025-11-25")],
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {"name": "create_invoice", "arguments": {}}
+        }),
+    );
+    assert_eq!(r.status, 403);
+    let r = post(
+        &both,
+        &[("mcp-protocol-version", "2025-11-25")],
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {"name": "create_invoice", "arguments": {}}
+        }),
+    );
+    assert_eq!(r.status, 200, "{}", r.text());
+
+    // Origin check blocks untrusted origin.
+    let r = post(
+        &read,
+        &[
+            ("mcp-protocol-version", "2025-11-25"),
+            ("origin", "https://evil.example"),
+        ],
+        &json!({"jsonrpc": "2.0", "id": 7, "method": "ping"}),
+    );
+    assert_eq!(r.status, 403);
+
+    // Strict 2026-07-28 remains strict (missing _meta / Mcp-Method rejected).
+    let r = post(
+        &read,
+        &[("mcp-protocol-version", "2026-07-28")],
+        &json!({"jsonrpc": "2.0", "id": 8, "method": "tools/list", "params": {}}),
+    );
+    assert_eq!(r.status, 400);
+    assert_eq!(r.json()["error"]["code"], -32602);
 }
 
 #[test]

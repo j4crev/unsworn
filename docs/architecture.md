@@ -286,10 +286,10 @@ Unsworn supports remote MCP servers at three levels, described in
   host. A tool call becomes a normal `request` to a worker.
 - **Routes offered as tools,** using each route's existing contract.
 
-Unsworn implements MCP 2026-07-28, which is stateless: no sessions and no
-handshake, with every request carrying its own protocol version. The
-endpoint needs no shared state, so it works on edge and serverless targets
-too.
+Unsworn implements MCP 2026-07-28 natively and accepts legacy Streamable HTTP
+clients (`2025-11-25`, `2025-06-18`, `2025-03-26`) statelessly: no sessions,
+with every request handled independently. The endpoint needs no shared state,
+so it works on edge and serverless targets too.
 
 In the core, `[mcp]` compiles to a `POST`-only route for the endpoint and
 one hidden route per tool. Tool routes are never matched by path. They
