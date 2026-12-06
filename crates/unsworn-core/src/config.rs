@@ -136,7 +136,7 @@ pub struct RawDimeDb {
     pub urls: Vec<String>,
     /// Consensus cluster settings for `mode = "cluster"`.
     pub cluster: Option<RawDimeDbCluster>,
-    /// Optional HTTP headers (supports `${env:...}`) sent to the remote dimeDB server.
+    /// Optional HTTP headers (supports `{env.NAME}`) sent to the remote dimeDB server.
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
     /// Retry window for UUIDv7 request IDs (e.g. `"10m"`).

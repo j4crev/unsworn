@@ -569,7 +569,7 @@
             "type": "string"
           },
           "default": {},
-          "description": "Optional HTTP headers (supports `${env:...}`) sent to the remote dimeDB server.",
+          "description": "Optional HTTP headers (supports `{env.NAME}`) sent to the remote dimeDB server.",
           "type": "object"
         },
         "http_token": {
