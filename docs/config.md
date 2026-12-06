@@ -772,14 +772,43 @@ invocations, so telemetry can arrive late or be lost there.
 
 ### `{env.NAME}`
 
-Values in these places can include `{env.NAME}`, replaced with the
-environment variable `NAME` when the config loads: auth scheme secrets, JWKS
-and verifier URLs, verifier `headers`, issuers, audiences and API keys, proxy upstreams, `[store].url` and `token`,
-an outbound service's `url` and `headers`, and runtime `env` values. A missing variable is an error.
+Values in the string fields below can include `{env.NAME}`, replaced with the
+environment variable `NAME` when the config loads:
+
+- **`[auth.*]`:** JWT `url`/`jwks_url`, `secret`, `issuer`, `audience`; API key `keys`, `url`, `headers.*`; webhook `secret`
+- **`[store]`:** `url`, `token`
+- **`[outbound.*]`:** `url`, `headers.*`
+- **`[runtimes.*]`:** `env.*` values
+- **`[[route]]` and `[mcp]`:** `proxy` / `proxy.upstreams`
+- **`[dimedb]`:** `url`, `urls`, `headers.*`, `http_token`, `cluster.listen`, `cluster.auth_token`, `cluster.peers[].addr`, `cluster.peers[].url`
+
+A missing variable is an error.
+
+> **Syntax and scope:** Use `{env.NAME}` (not `$NAME` or `${NAME}`). There is no default-value fallback syntax (like `${NAME:-default}`), and substitution runs after TOML/YAML parsing on the fields listed above only. Non-string fields (numbers, booleans, durations) cannot use `{env.NAME}`, and `{env.NAME}` placed in any other string field (such as `[server].listen`, `cors.origins`, `origin.allow`, `ip`, or `response_headers`) is left as a literal string rather than expanded.
+
+#### Supplying environment variables (`.env` files)
+
+Unsworn reads variables from the process environment (or the platform's runtime bindings on Cloudflare, Vercel, and Netlify). It does **not** automatically load `.env` files, and excludes `.env` / `.env.*` from container images and static routes.
+
+- **Local development:** Export variables in your shell, pass them inline, or load a `.env` file before invoking `unsworn`:
+
+  ```sh
+  # Inline
+  JWT_SECRET=dev-secret unsworn dev
+
+  # From a local .env file (bash/zsh)
+  set -a && source .env && set +a
+  unsworn dev
+  ```
+
+- **Containers / VPS:** Pass variables at runtime with `docker run --env-file .env ...` (or `-e VAR=...`) or systemd's `EnvironmentFile=`.
+- **CI / builds:** `unsworn plan`, `unsworn diff`, and `unsworn build` compile symbolically and do not require runtime `{env.NAME}` secrets to be set on the build machine. `unsworn check` requires them unless `--target <platform>` is passed.
+
+#### Worker secret isolation
 
 Workers inherit Unsworn's environment, except for the variables it reads
 its own credentials from: a JWT or webhook `secret`, API `keys`, verifier `headers`,
-`[store].url` and `token`, and an outbound service's `headers`. A handler that could read the signing secret
+`[store].url` and `token`, an outbound service's `headers`, and `[dimedb]`'s `headers`, `http_token`, and `cluster.auth_token`. A handler that could read the signing secret
 could mint its own tokens, so those stay with Unsworn. If a handler needs
 one of them (the same Redis, say), pass it on by name:
 
