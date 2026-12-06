@@ -1704,6 +1704,7 @@ impl<'h> Compiler<'h> {
             Vec::new()
         };
 
+        #[cfg(not(target_arch = "wasm32"))]
         self.check_unsupported_env(&raw);
 
         let server = self.server(&raw);
@@ -2762,6 +2763,8 @@ impl<'h> Compiler<'h> {
     /// Flags `{env.*}` placeholders written in fields that do not support
     /// environment substitution, so they fail loudly instead of silently
     /// behaving as literal strings.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline(never)]
     fn reject_env_if_present(&mut self, value: &str, loc: &str) {
         if value.contains("{env.") {
             self.diags.push(
@@ -2774,6 +2777,36 @@ impl<'h> Compiler<'h> {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline(never)]
+    fn reject_env_field(&mut self, value: &str, loc: &str, field: &str) {
+        if value.contains("{env.") {
+            let at = if field.is_empty() {
+                loc.to_string()
+            } else {
+                format!("{loc}.{field}")
+            };
+            self.reject_env_if_present(value, &at);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline(never)]
+    fn reject_env_opt(&mut self, value: Option<&String>, loc: &str, field: &str) {
+        if let Some(v) = value {
+            self.reject_env_field(v, loc, field);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline(never)]
+    fn reject_env_slice(&mut self, values: &[String], loc: &str, field: &str) {
+        for v in values {
+            self.reject_env_field(v, loc, field);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn reject_env_in_json(&mut self, value: &Value, loc: &str) {
         match value {
             Value::String(s) => self.reject_env_if_present(s, loc),
@@ -2791,158 +2824,117 @@ impl<'h> Compiler<'h> {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn check_unsupported_env_policies(&mut self, p: &RawPolicies, loc: &str) {
         if let Some(OrOff::On(c)) = &p.cors {
-            for m in c.methods.iter().flatten() {
-                self.reject_env_if_present(m, &format!("{loc}.cors.methods"));
+            if let Some(m) = &c.methods {
+                self.reject_env_slice(m, loc, "cors.methods");
             }
-            for h in c.headers.iter().flatten() {
-                self.reject_env_if_present(h, &format!("{loc}.cors.headers"));
+            if let Some(h) = &c.headers {
+                self.reject_env_slice(h, loc, "cors.headers");
             }
-            for h in &c.expose {
-                self.reject_env_if_present(h, &format!("{loc}.cors.expose"));
-            }
+            self.reject_env_slice(&c.expose, loc, "cors.expose");
         }
-        if let Some(OrOff::On(rl)) = &p.rate_limit
-            && let Some(k) = &rl.key
-        {
-            self.reject_env_if_present(k, &format!("{loc}.rate_limit.key"));
+        if let Some(OrOff::On(rl)) = &p.rate_limit {
+            self.reject_env_opt(rl.key.as_ref(), loc, "rate_limit.key");
         }
         if let Some(OrOff::On(cache)) = &p.cache {
-            if let Some(k) = &cache.key {
-                self.reject_env_if_present(k, &format!("{loc}.cache.key"));
-            }
-            for v in &cache.vary {
-                self.reject_env_if_present(v, &format!("{loc}.cache.vary"));
-            }
+            self.reject_env_opt(cache.key.as_ref(), loc, "cache.key");
+            self.reject_env_slice(&cache.vary, loc, "cache.vary");
         }
         if let Some(OrOff::On(h)) = &p.response_headers {
             for k in h.set.keys() {
-                self.reject_env_if_present(k, &format!("{loc}.response_headers.set"));
+                self.reject_env_field(k, loc, "response_headers.set");
             }
-            for r in &h.remove {
-                self.reject_env_if_present(r, &format!("{loc}.response_headers.remove"));
-            }
+            self.reject_env_slice(&h.remove, loc, "response_headers.remove");
         }
         if let Some(OrOff::On(before)) = &p.before {
-            for b in before {
-                self.reject_env_if_present(b, &format!("{loc}.before"));
-            }
+            self.reject_env_slice(before, loc, "before");
         }
         if let Some(OrOff::On(req)) = &p.require {
             for (k, v) in req {
-                self.reject_env_if_present(k, &format!("{loc}.require"));
+                self.reject_env_field(k, loc, "require");
                 match v {
                     config::RawRequireValue::Name(s) => {
-                        self.reject_env_if_present(s, &format!("{loc}.require.\"{k}\""));
+                        if s.contains("{env.") {
+                            self.reject_env_if_present(s, &format!("{loc}.require.\"{k}\""));
+                        }
                     }
                     config::RawRequireValue::Dotted(map) => {
                         for (ik, iv) in map {
-                            self.reject_env_if_present(ik, &format!("{loc}.require.{k}"));
-                            self.reject_env_if_present(iv, &format!("{loc}.require.{k}.{ik}"));
+                            if ik.contains("{env.") {
+                                self.reject_env_if_present(ik, &format!("{loc}.require.{k}"));
+                            }
+                            if iv.contains("{env.") {
+                                self.reject_env_if_present(iv, &format!("{loc}.require.{k}.{ik}"));
+                            }
                         }
                     }
                 }
             }
         }
-        for set in p.use_sets.iter().flatten() {
-            self.reject_env_if_present(set, &format!("{loc}.use"));
+        if let Some(sets) = &p.use_sets {
+            self.reject_env_slice(sets, loc, "use");
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn check_unsupported_env(&mut self, raw: &RawConfig) {
         if let Some(r) = &raw.routes {
-            self.reject_env_if_present(&r.dir, "[routes].dir");
+            self.reject_env_field(&r.dir, "[routes]", "dir");
         }
         if let Some(oa) = &raw.openapi {
-            if let Some(s) = &oa.spec {
-                self.reject_env_if_present(s, "[openapi].spec");
-            }
-            if let Some(h) = &oa.handler {
-                self.reject_env_if_present(h, "[openapi].handler");
-            }
-            if let Some(t) = &oa.title {
-                self.reject_env_if_present(t, "[openapi].title");
-            }
-            if let Some(v) = &oa.version {
-                self.reject_env_if_present(v, "[openapi].version");
-            }
+            self.reject_env_opt(oa.spec.as_ref(), "[openapi]", "spec");
+            self.reject_env_opt(oa.handler.as_ref(), "[openapi]", "handler");
+            self.reject_env_opt(oa.title.as_ref(), "[openapi]", "title");
+            self.reject_env_opt(oa.version.as_ref(), "[openapi]", "version");
         }
         if let Some(g) = &raw.types {
-            if let Some(s) = &g.ts {
-                self.reject_env_if_present(s, "[gen].ts");
-            }
-            if let Some(s) = &g.python {
-                self.reject_env_if_present(s, "[gen].python");
-            }
-            if let Some(s) = &g.rust {
-                self.reject_env_if_present(s, "[gen].rust");
-            }
+            self.reject_env_opt(g.ts.as_ref(), "[gen]", "ts");
+            self.reject_env_opt(g.python.as_ref(), "[gen]", "python");
+            self.reject_env_opt(g.rust.as_ref(), "[gen]", "rust");
             if let Some(go) = &g.go {
                 match go {
-                    config::RawGenGo::File(f) => self.reject_env_if_present(f, "[gen].go"),
+                    config::RawGenGo::File(f) => self.reject_env_field(f, "[gen]", "go"),
                     config::RawGenGo::Full(f) => {
-                        self.reject_env_if_present(&f.file, "[gen].go.file");
-                        if let Some(p) = &f.package {
-                            self.reject_env_if_present(p, "[gen].go.package");
-                        }
+                        self.reject_env_field(&f.file, "[gen]", "go.file");
+                        self.reject_env_opt(f.package.as_ref(), "[gen]", "go.package");
                     }
                 }
             }
         }
         for (name, rt) in &raw.runtimes {
             let loc = format!("[runtimes.{name}]");
-            self.reject_env_if_present(&rt.command, &format!("{loc}.command"));
-            if let Some(b) = &rt.build {
-                self.reject_env_if_present(b, &format!("{loc}.build"));
-            }
-            for ext in &rt.extensions {
-                self.reject_env_if_present(ext, &format!("{loc}.extensions"));
-            }
-            for c in &rt.calls {
-                self.reject_env_if_present(c, &format!("{loc}.calls"));
-            }
+            self.reject_env_field(&rt.command, &loc, "command");
+            self.reject_env_opt(rt.build.as_ref(), &loc, "build");
+            self.reject_env_slice(&rt.extensions, &loc, "extensions");
+            self.reject_env_slice(&rt.calls, &loc, "calls");
         }
         for (name, scheme) in &raw.auth {
             let loc = format!("[auth.{name}]");
             match scheme {
                 RawAuthScheme::Jwt(j) => {
-                    if let Some(h) = &j.header {
-                        self.reject_env_if_present(h, &format!("{loc}.header"));
-                    }
-                    for a in j.algorithms.iter().flatten() {
-                        self.reject_env_if_present(a, &format!("{loc}.algorithms"));
+                    self.reject_env_opt(j.header.as_ref(), &loc, "header");
+                    if let Some(a) = &j.algorithms {
+                        self.reject_env_slice(a, &loc, "algorithms");
                     }
                     if let Some(pr) = &j.protected_resource {
-                        for s in &pr.scopes_supported {
-                            self.reject_env_if_present(
-                                s,
-                                &format!("{loc}.protected_resource.scopes_supported"),
-                            );
-                        }
+                        self.reject_env_slice(
+                            &pr.scopes_supported,
+                            &loc,
+                            "protected_resource.scopes_supported",
+                        );
                     }
                 }
                 RawAuthScheme::ApiKey(k) => {
-                    if let Some(h) = &k.header {
-                        self.reject_env_if_present(h, &format!("{loc}.header"));
-                    }
-                    if let Some(q) = &k.query {
-                        self.reject_env_if_present(q, &format!("{loc}.query"));
-                    }
+                    self.reject_env_opt(k.header.as_ref(), &loc, "header");
+                    self.reject_env_opt(k.query.as_ref(), &loc, "query");
                 }
                 RawAuthScheme::Webhook(w) => {
-                    if let Some(p) = &w.provider {
-                        self.reject_env_if_present(p, &format!("{loc}.provider"));
-                    }
-                    if let Some(h) = &w.header {
-                        self.reject_env_if_present(h, &format!("{loc}.header"));
-                    }
-                    if let Some(e) = &w.encoding {
-                        self.reject_env_if_present(e, &format!("{loc}.encoding"));
-                    }
-                    if let Some(p) = &w.prefix {
-                        self.reject_env_if_present(p, &format!("{loc}.prefix"));
-                    }
+                    self.reject_env_opt(w.provider.as_ref(), &loc, "provider");
+                    self.reject_env_opt(w.header.as_ref(), &loc, "header");
+                    self.reject_env_opt(w.encoding.as_ref(), &loc, "encoding");
+                    self.reject_env_opt(w.prefix.as_ref(), &loc, "prefix");
                 }
             }
         }
@@ -2952,134 +2944,88 @@ impl<'h> Compiler<'h> {
         self.check_unsupported_env_policies(&raw.defaults, "[defaults]");
         for (i, r) in raw.route.iter().enumerate() {
             let loc = format!("[[route]][{}]", i + 1);
-            self.reject_env_if_present(&r.path, &format!("{loc}.path"));
+            self.reject_env_field(&r.path, &loc, "path");
             if let Some(m) = &r.method {
-                for v in m.to_vec() {
-                    self.reject_env_if_present(&v, &format!("{loc}.method"));
-                }
+                self.reject_env_slice(&m.to_vec(), &loc, "method");
             }
-            if let Some(h) = &r.handler {
-                self.reject_env_if_present(h, &format!("{loc}.handler"));
-            }
-            if let Some(rt) = &r.runtime {
-                self.reject_env_if_present(rt, &format!("{loc}.runtime"));
-            }
+            self.reject_env_opt(r.handler.as_ref(), &loc, "handler");
+            self.reject_env_opt(r.runtime.as_ref(), &loc, "runtime");
             if let Some(resp) = &r.respond {
                 if let Some(j) = &resp.json {
                     self.reject_env_in_json(j, &format!("{loc}.respond.json"));
                 }
                 for k in resp.headers.keys() {
-                    self.reject_env_if_present(k, &format!("{loc}.respond.headers"));
+                    self.reject_env_field(k, &loc, "respond.headers");
                 }
             }
             if let Some(st) = &r.static_files {
-                if let Some(s) = &st.spa_fallback {
-                    self.reject_env_if_present(s, &format!("{loc}.static.spa_fallback"));
-                }
-                if let Some(s) = &st.index {
-                    self.reject_env_if_present(s, &format!("{loc}.static.index"));
-                }
-                if let Some(s) = &st.cache_control {
-                    self.reject_env_if_present(s, &format!("{loc}.static.cache_control"));
-                }
+                self.reject_env_opt(st.spa_fallback.as_ref(), &loc, "static.spa_fallback");
+                self.reject_env_opt(st.index.as_ref(), &loc, "static.index");
+                self.reject_env_opt(st.cache_control.as_ref(), &loc, "static.cache_control");
             }
             if let Some(config::RawProxy::Full(f)) = &r.proxy {
-                if let Some(rt) = &f.runtime {
-                    self.reject_env_if_present(rt, &format!("{loc}.proxy.runtime"));
-                }
-                if let Some(s) = &f.strip_prefix {
-                    self.reject_env_if_present(s, &format!("{loc}.proxy.strip_prefix"));
-                }
-                if let Some(s) = &f.sticky {
-                    self.reject_env_if_present(s, &format!("{loc}.proxy.sticky"));
-                }
+                self.reject_env_opt(f.runtime.as_ref(), &loc, "proxy.runtime");
+                self.reject_env_opt(f.strip_prefix.as_ref(), &loc, "proxy.strip_prefix");
+                self.reject_env_opt(f.sticky.as_ref(), &loc, "proxy.sticky");
             }
             if let Some(sh) = &r.shadow {
                 match sh {
-                    config::RawShadow::Handler(h) => {
-                        self.reject_env_if_present(h, &format!("{loc}.shadow"));
-                    }
+                    config::RawShadow::Handler(h) => self.reject_env_field(h, &loc, "shadow"),
                     config::RawShadow::Full(f) => {
-                        self.reject_env_if_present(&f.handler, &format!("{loc}.shadow.handler"));
-                        if let Some(rt) = &f.runtime {
-                            self.reject_env_if_present(rt, &format!("{loc}.shadow.runtime"));
-                        }
+                        self.reject_env_field(&f.handler, &loc, "shadow.handler");
+                        self.reject_env_opt(f.runtime.as_ref(), &loc, "shadow.runtime");
                     }
                 }
             }
             if let Some(inv) = &r.invalidates {
-                for p in inv {
-                    self.reject_env_if_present(p, &format!("{loc}.invalidates"));
-                }
+                self.reject_env_slice(inv, &loc, "invalidates");
             }
             self.check_unsupported_env_policies(&r.policies(), &loc);
         }
         for (i, f) in raw.function.iter().enumerate() {
             let loc = format!("[[function]][{}]", i + 1);
-            self.reject_env_if_present(&f.name, &format!("{loc}.name"));
-            self.reject_env_if_present(&f.handler, &format!("{loc}.handler"));
-            if let Some(rt) = &f.runtime {
-                self.reject_env_if_present(rt, &format!("{loc}.runtime"));
-            }
+            self.reject_env_field(&f.name, &loc, "name");
+            self.reject_env_field(&f.handler, &loc, "handler");
+            self.reject_env_opt(f.runtime.as_ref(), &loc, "runtime");
         }
         for (name, o) in &raw.outbound {
             let loc = format!("[outbound.{name}]");
-            for m in o.methods.iter().flatten() {
-                self.reject_env_if_present(m, &format!("{loc}.methods"));
+            if let Some(m) = &o.methods {
+                self.reject_env_slice(m, &loc, "methods");
             }
-            for p in o.paths.iter().flatten() {
-                self.reject_env_if_present(p, &format!("{loc}.paths"));
+            if let Some(p) = &o.paths {
+                self.reject_env_slice(p, &loc, "paths");
             }
         }
         if let Some(t) = &raw.telemetry {
-            self.reject_env_if_present(&t.outbound, "[telemetry].outbound");
+            self.reject_env_field(&t.outbound, "[telemetry]", "outbound");
         }
         if let Some(m) = &raw.mcp {
-            self.reject_env_if_present(&m.path, "[mcp].path");
-            if let Some(n) = &m.name {
-                self.reject_env_if_present(n, "[mcp].name");
-            }
-            if let Some(v) = &m.version {
-                self.reject_env_if_present(v, "[mcp].version");
-            }
-            if let Some(t) = &m.title {
-                self.reject_env_if_present(t, "[mcp].title");
-            }
-            if let Some(i) = &m.instructions {
-                self.reject_env_if_present(i, "[mcp].instructions");
-            }
+            self.reject_env_field(&m.path, "[mcp]", "path");
+            self.reject_env_opt(m.name.as_ref(), "[mcp]", "name");
+            self.reject_env_opt(m.version.as_ref(), "[mcp]", "version");
+            self.reject_env_opt(m.title.as_ref(), "[mcp]", "title");
+            self.reject_env_opt(m.instructions.as_ref(), "[mcp]", "instructions");
             self.check_unsupported_env_policies(&m.policies(), "[mcp]");
             for (i, tool) in m.tool.iter().enumerate() {
                 let loc = format!("[[mcp.tool]][{}]", i + 1);
-                self.reject_env_if_present(&tool.name, &format!("{loc}.name"));
-                if let Some(t) = &tool.title {
-                    self.reject_env_if_present(t, &format!("{loc}.title"));
-                }
-                if let Some(d) = &tool.description {
-                    self.reject_env_if_present(d, &format!("{loc}.description"));
-                }
-                if let Some(h) = &tool.handler {
-                    self.reject_env_if_present(h, &format!("{loc}.handler"));
-                }
-                if let Some(rt) = &tool.runtime {
-                    self.reject_env_if_present(rt, &format!("{loc}.runtime"));
-                }
+                self.reject_env_field(&tool.name, &loc, "name");
+                self.reject_env_opt(tool.title.as_ref(), &loc, "title");
+                self.reject_env_opt(tool.description.as_ref(), &loc, "description");
+                self.reject_env_opt(tool.handler.as_ref(), &loc, "handler");
+                self.reject_env_opt(tool.runtime.as_ref(), &loc, "runtime");
                 self.check_unsupported_env_policies(&tool.policies(), &loc);
             }
         }
         if let Some(d) = &raw.dimedb {
-            self.reject_env_if_present(&d.schema, "[dimedb].schema");
-            if let Some(r) = &d.rules {
-                self.reject_env_if_present(r, "[dimedb].rules");
+            self.reject_env_field(&d.schema, "[dimedb]", "schema");
+            self.reject_env_opt(d.rules.as_ref(), "[dimedb]", "rules");
+            self.reject_env_opt(d.prefix.as_ref(), "[dimedb]", "prefix");
+            if let Some(c) = &d.mcp_commands {
+                self.reject_env_slice(c, "[dimedb]", "mcp_commands");
             }
-            if let Some(p) = &d.prefix {
-                self.reject_env_if_present(p, "[dimedb].prefix");
-            }
-            for c in d.mcp_commands.iter().flatten() {
-                self.reject_env_if_present(c, "[dimedb].mcp_commands");
-            }
-            for t in d.mcp_tables.iter().flatten() {
-                self.reject_env_if_present(t, "[dimedb].mcp_tables");
+            if let Some(t) = &d.mcp_tables {
+                self.reject_env_slice(t, "[dimedb]", "mcp_tables");
             }
         }
     }
