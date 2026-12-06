@@ -1,9 +1,10 @@
 //! MCP endpoints: the compiled `[mcp]` table and its tools.
 //!
-//! Unsworn speaks MCP protocol version [`PROTOCOL_VERSION`] only. That
-//! version is stateless: no sessions and no `initialize` handshake. Every
-//! request carries its protocol version, and each request is handled on its
-//! own. See `docs/mcp.md`.
+//! Unsworn natively implements MCP [`PROTOCOL_VERSION`] (stateless, with
+//! header-mirrored metadata and `_meta` validation), and also accepts
+//! Streamable HTTP clients speaking [`LEGACY_VERSIONS`] (`2025-11-25`,
+//! `2025-06-18`, `2025-03-26`) through the same stateless pipeline. See
+//! `docs/mcp.md`.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,11 +18,27 @@ use crate::validate::BodyRule;
 
 pub mod rpc;
 
-/// The MCP protocol version Unsworn implements.
+/// The MCP protocol version Unsworn implements natively.
 pub const PROTOCOL_VERSION: &str = "2026-07-28";
 
+/// The newest legacy Streamable HTTP protocol version Unsworn supports.
+pub const LATEST_LEGACY_VERSION: &str = "2025-11-25";
+
+/// The default protocol version assumed when a legacy Streamable HTTP client
+/// omits `MCP-Protocol-Version` (per the MCP 2025-06-18+ transport spec).
+pub const DEFAULT_LEGACY_VERSION: &str = "2025-03-26";
+
+/// Earlier Streamable HTTP protocol versions accepted for compatibility,
+/// newest first.
+pub const LEGACY_VERSIONS: &[&str] = &[LATEST_LEGACY_VERSION, "2025-06-18", DEFAULT_LEGACY_VERSION];
+
 /// Every protocol version Unsworn accepts, newest first.
-pub const SUPPORTED_VERSIONS: &[&str] = &[PROTOCOL_VERSION];
+pub const SUPPORTED_VERSIONS: &[&str] = &[
+    PROTOCOL_VERSION,
+    LATEST_LEGACY_VERSION,
+    "2025-06-18",
+    DEFAULT_LEGACY_VERSION,
+];
 
 /// The compiled `[mcp]` table.
 #[derive(Debug, Clone)]

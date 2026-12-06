@@ -63,7 +63,7 @@ pub(super) async fn serve<H: Host>(
         .tool_call()
         .and_then(|(name, args)| Some((mcp.tool(name)?, args)));
     if let Some((tool, args)) = &call
-        && let Err(e) = rpc::check_param_headers(tool, args, &headers)
+        && let Err(e) = rpc::check_param_headers_mode(tool, args, &headers, msg.is_strict())
     {
         return rpc_error(msg.id.as_ref(), &e);
     }
@@ -155,19 +155,50 @@ async fn hosted<H: Host>(
     claims: Option<Map<String, Value>>,
 ) -> Resp<H> {
     let Some(id) = &msg.id else {
-        // No client notifications need an answer in MCP 2026-07-28.
+        // Client notifications (e.g. `notifications/initialized`) get 202 Accepted.
         return empty_response(StatusCode::ACCEPTED);
     };
-    let ok = |result| json_response(StatusCode::OK, &rpc::result(id, result, Some(&mcp.server)));
+    let strict = msg.is_strict();
+    let ok = |result| {
+        let body = if strict {
+            rpc::result(id, result, Some(&mcp.server))
+        } else {
+            rpc::legacy_result(id, result)
+        };
+        json_response(StatusCode::OK, &body)
+    };
+    let rpc_err = |err: RpcError| {
+        // Streamable HTTP 2025-xx clients treat HTTP 404 as session expiry,
+        // so method-level JSON-RPC errors return HTTP 200 in legacy mode.
+        let err = if strict {
+            err
+        } else {
+            RpcError { status: 200, ..err }
+        };
+        rpc_error(Some(id), &err)
+    };
     match msg.method.as_str() {
+        "initialize" if !strict => {
+            let version = msg
+                .protocol_version
+                .as_deref()
+                .unwrap_or(crate::mcp::LATEST_LEGACY_VERSION);
+            ok(rpc::initialize(mcp, version))
+        }
+        "ping" if !strict => ok(Map::new()),
         "server/discover" => ok(rpc::discover(mcp)),
         "tools/list" => {
-            if msg.params.get("cursor").is_some() {
+            if msg.params.get("cursor").is_some_and(|v| !v.is_null()) {
                 // The whole list fits in one page, so no cursor is valid.
-                return rpc_error(Some(id), &RpcError::invalid_params("unknown cursor"));
+                return rpc_err(RpcError::invalid_params("unknown cursor"));
             }
             let visible = visible_tools(ctx, mcp, &parts).await;
-            ok(rpc::list_tools(mcp, |t| visible.contains(&t.name)))
+            let list = if strict {
+                rpc::list_tools(mcp, |t| visible.contains(&t.name))
+            } else {
+                rpc::legacy_list_tools(mcp, |t| visible.contains(&t.name))
+            };
+            ok(list)
         }
         "tools/call" => match call {
             Some(call) => match call.check(ctx, &parts, context, claims).await {
@@ -176,13 +207,10 @@ async fn hosted<H: Host>(
             },
             None => {
                 let name = msg.tool_call().map(|(n, _)| n).unwrap_or_default();
-                rpc_error(
-                    Some(id),
-                    &RpcError::invalid_params(format!("unknown tool: {name}")),
-                )
+                rpc_err(RpcError::invalid_params(format!("unknown tool: {name}")))
             }
         },
-        other => rpc_error(Some(id), &RpcError::method_not_found(other)),
+        other => rpc_err(RpcError::method_not_found(other)),
     }
 }
 
@@ -503,10 +531,12 @@ impl ToolCall<'_> {
             other_body: response.body_len.is_some() || response.stream,
         });
         let id = self.msg.id.clone().unwrap_or(Value::Null);
-        json_response(
-            StatusCode::OK,
-            &rpc::result(&id, result, Some(&self.mcp.server)),
-        )
+        let body = if self.msg.is_strict() {
+            rpc::result(&id, result, Some(&self.mcp.server))
+        } else {
+            rpc::legacy_result(&id, result)
+        };
+        json_response(StatusCode::OK, &body)
     }
 
     /// [`ToolCall::error`], for a call `rule` turned away.
@@ -517,12 +547,14 @@ impl ToolCall<'_> {
     /// A tool result with `isError: true`, answered by Unsworn.
     fn error<B>(&self, text: impl Into<String>) -> crate::pipeline::host::Response<B> {
         let id = self.msg.id.clone().unwrap_or(Value::Null);
-        // A proxied server's identity isn't ours to report.
-        let server = self.mcp.hosted().then_some(&self.mcp.server);
-        json_response(
-            StatusCode::OK,
-            &rpc::result(&id, rpc::tool_error(text), server),
-        )
+        let body = if self.msg.is_strict() {
+            // A proxied server's identity isn't ours to report.
+            let server = self.mcp.hosted().then_some(&self.mcp.server);
+            rpc::result(&id, rpc::tool_error(text), server)
+        } else {
+            rpc::legacy_result(&id, rpc::tool_error(text))
+        };
+        json_response(StatusCode::OK, &body)
     }
 }
 

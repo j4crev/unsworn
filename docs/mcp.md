@@ -18,14 +18,25 @@ Local servers that a client starts and talks to over stdio don't benefit.
 ## Protocol version
 
 Where Unsworn speaks MCP itself (levels 2 and 3, and per-tool policies for a
-proxied server), it implements MCP **2026-07-28** and nothing older.
+proxied server), it implements MCP **2026-07-28** natively and also accepts
+Streamable HTTP clients speaking **2025-11-25**, **2025-06-18**, and
+**2025-03-26**:
 
-That version made MCP stateless. There are no sessions and no `initialize`
-handshake. Every request carries its protocol version and client details,
-so any Unsworn instance can answer any request with no shared state.
-Clients built for earlier versions (2025-11-25 and before) use the
-handshake, so they can't talk to an Unsworn MCP endpoint. When they try,
-they get `400 Bad Request` with an error that lists the supported versions.
+- **Strict 2026-07-28:** Requests carrying `MCP-Protocol-Version: 2026-07-28`
+  (or `_meta["io.modelcontextprotocol/protocolVersion"]`) get full stateless
+  2026-07-28 validation: header-vs-body matching (`MCP-Protocol-Version`,
+  `Mcp-Method`, `Mcp-Name`, `Mcp-Param-*`) and `_meta` checks.
+- **Stateless compatibility for 2025-11-25 / 2025-06-18 / 2025-03-26:**
+  Shipping Streamable HTTP clients that open with `initialize` (and omit
+  `Mcp-Method`, `Mcp-Name`, and `_meta`) are handled statelessly with no
+  sessions—answering `initialize`, `notifications/initialized` (`202 Accepted`),
+  and `ping` (`{}`), while parsing `method` and `params.name` from the
+  JSON-RPC body and running every request through the exact same OAuth scope,
+  `Origin`, rate-limit, `require`, `before`, and input-schema checks. Any
+  mirrored headers a legacy client *does* send are still cross-checked against
+  the body, and duplicate JSON object keys are always rejected.
+- Requests carrying an unsupported `MCP-Protocol-Version` get `400 Bad Request`
+  with an error that lists the supported versions.
 
 Level 1 doesn't depend on the version, because the MCP server behind
 Unsworn handles the protocol itself.
@@ -188,9 +199,10 @@ rate_limit = { requests = 10, per = "1m", key = "auth.sub" }
 - The [policies](#policies) and the way their failures are reported are the
   same as for tools Unsworn hosts. A call that fails one never reaches the
   server.
-- The server behind the proxy must speak MCP 2026-07-28, like the clients.
-  For an older server, use a plain [level 1](#level-1-in-front-of-an-existing-mcp-server)
-  route.
+- The server behind the proxy may speak MCP 2026-07-28 or Streamable HTTP
+  `2025-11-25`, `2025-06-18`, or `2025-03-26`. For older SSE-only transports
+  (such as `2024-11-05`), use a plain
+  [level 1](#level-1-in-front-of-an-existing-mcp-server) route.
 
 ## Level 2: MCP tools as handlers
 
@@ -229,19 +241,23 @@ showing the policies a call to it gets and where each one came from.
 
 ### What Unsworn handles
 
-- **The protocol:** `server/discover`, `tools/list` and `tools/call`.
-  Unknown methods get `404` with a JSON-RPC `-32601` error. Notifications
-  get `202`. `GET` and `DELETE` get `405`, since the endpoint takes only
-  `POST`.
-- **Version and header checks.** The `MCP-Protocol-Version` header and the
-  protocol version in the request's `_meta` must match each other and a
-  version Unsworn supports. The `Mcp-Method`, `Mcp-Name` and `Mcp-Param-*`
-  headers must match the body. Failures get `400` with the MCP error for
-  the case (`-32022` for an unsupported version, which lists the supported
-  ones, and `-32020` for headers that don't match).
+- **The protocol:** `server/discover`, `tools/list` and `tools/call` for MCP
+  2026-07-28, plus stateless `initialize` and `ping` for legacy Streamable HTTP
+  (`2025-11-25`, `2025-06-18`, `2025-03-26`). Notifications (including
+  `notifications/initialized`) get `202`. `GET` and `DELETE` get `405`, since
+  the endpoint takes only `POST`.
+- **Version and header checks.** For MCP 2026-07-28, the
+  `MCP-Protocol-Version` header and the protocol version in the request's
+  `_meta` must match each other, and `Mcp-Method`, `Mcp-Name` and `Mcp-Param-*`
+  headers must match the body. For legacy Streamable HTTP (`2025-11-25`,
+  `2025-06-18`, `2025-03-26`), those mirrored headers and `_meta` are optional,
+  but any header that *is* sent is still checked against the body. Failures get
+  `400` with the MCP error for the case (`-32022` for an unsupported version,
+  which lists the supported ones, and `-32020` for headers that don't match).
 - **Responses.** Unsworn answers each request with a single
-  `application/json` object. Every result has `resultType: "complete"` and
-  the server's name and version in its `_meta`.
+  `application/json` object. MCP 2026-07-28 results include
+  `resultType: "complete"` and the server's name and version in `_meta`; legacy
+  Streamable HTTP results omit those 2026-07-28-only fields.
 - **Cancellation.** In MCP 2026-07-28, a client cancels a request by
   closing its connection. Unsworn then sends the worker a `cancel` message,
   the same as for any HTTP request whose client goes away.

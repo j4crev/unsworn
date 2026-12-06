@@ -1,13 +1,15 @@
 //! Reading MCP JSON-RPC requests and building replies.
 //!
 //! Hosts pass in the body bytes and the request metadata headers; this
-//! module checks them against each other and against MCP 2026-07-28, and
-//! never touches the network.
+//! module checks them against each other and against MCP 2026-07-28 (strict)
+//! or legacy Streamable HTTP (2025-11-25, 2025-06-18, 2025-03-26), and never
+//! touches the network.
 
 use serde_json::{Map, Value, json};
 
 use super::{
-    McpEndpoint, McpTool, PROTOCOL_VERSION, ParamHeader, ParamKind, SUPPORTED_VERSIONS, ServerInfo,
+    DEFAULT_LEGACY_VERSION, LATEST_LEGACY_VERSION, LEGACY_VERSIONS, McpEndpoint, McpTool,
+    PROTOCOL_VERSION, ParamHeader, ParamKind, SUPPORTED_VERSIONS, ServerInfo,
 };
 use crate::config::ListTools;
 use crate::validate::FieldError;
@@ -68,7 +70,10 @@ impl RpcError {
             data: Some(json!({ "supported": SUPPORTED_VERSIONS, "requested": requested })),
             ..RpcError::new(
                 UNSUPPORTED_PROTOCOL_VERSION,
-                format!("Unsupported protocol version: this server speaks MCP {PROTOCOL_VERSION}"),
+                format!(
+                    "Unsupported protocol version: this server speaks MCP {}",
+                    SUPPORTED_VERSIONS.join(", ")
+                ),
             )
         }
     }
@@ -220,7 +225,15 @@ impl Message {
         self.id.is_none()
     }
 
-    /// For `tools/call`: the tool name and its arguments (`{}` when absent).
+    /// Whether this message uses strict MCP 2026-07-28 framing
+    /// (`MCP-Protocol-Version: 2026-07-28`, `_meta` metadata, and required
+    /// mirrored headers).
+    pub fn is_strict(&self) -> bool {
+        self.protocol_version.as_deref() == Some(PROTOCOL_VERSION)
+    }
+
+    /// For `tools/call`: the tool name and its arguments (`{}` when absent
+    /// or `null`).
     pub fn tool_call(&self) -> Option<(&str, Value)> {
         if self.method != "tools/call" {
             return None;
@@ -229,6 +242,7 @@ impl Message {
         let args = self
             .params
             .get("arguments")
+            .filter(|v| !v.is_null())
             .cloned()
             .unwrap_or_else(|| json!({}));
         Some((name, args))
@@ -237,7 +251,14 @@ impl Message {
 
 /// Reads one message and checks it against its headers: the protocol
 /// version, `Mcp-Method` and `Mcp-Name`. `Mcp-Param-*` headers depend on the
-/// tool, so [`check_param_headers`] checks them.
+/// tool, so [`check_param_headers`] / [`check_param_headers_mode`] check them.
+///
+/// Requests carrying `MCP-Protocol-Version: 2026-07-28` (or `_meta` version
+/// metadata) follow strict MCP 2026-07-28 checks. Streamable HTTP clients
+/// speaking `2025-11-25`, `2025-06-18`, or `2025-03-26` (including stateless
+/// `initialize`, `notifications/initialized`, and `ping`) are accepted without
+/// `Mcp-Method`/`Mcp-Name`/`_meta`, while any mirrored headers they *do* send
+/// are still verified against the parsed JSON-RPC body.
 pub fn read(body: &[u8], headers: &Headers) -> Result<Message, Rejected> {
     let reject = |id: Option<&Value>, error: RpcError| Rejected {
         id: id.cloned(),
@@ -304,7 +325,7 @@ pub fn read(body: &[u8], headers: &Headers) -> Result<Message, Rejected> {
         return Err(invalid("a request needs an `id`"));
     }
     let params = match obj.get("params") {
-        None => Map::new(),
+        None | Some(Value::Null) => Map::new(),
         Some(Value::Object(p)) => p.clone(),
         Some(_) => {
             return Err(reject(
@@ -332,57 +353,96 @@ pub fn read(body: &[u8], headers: &Headers) -> Result<Message, Rejected> {
     let meta_version = meta
         .and_then(|m| m.get(META_VERSION))
         .and_then(Value::as_str);
-    let mut protocol_version = None;
-    if id.is_some() {
-        // Clients for MCP 2025-11-25 and earlier open with `initialize`
-        // and no per-request version; tell them which versions work.
-        if method == "initialize" || (headers.protocol_version.is_none() && meta_version.is_none())
+
+    let (strict, protocol_version) = if id.is_some() {
+        match (headers.protocol_version.as_deref(), meta_version) {
+            (Some(hv), Some(bv)) => {
+                if hv != bv {
+                    return Err(reject(
+                        id,
+                        RpcError::mismatch(format!(
+                            "Header mismatch: MCP-Protocol-Version header value '{hv}' does not match body value '{bv}'"
+                        )),
+                    ));
+                }
+                if !SUPPORTED_VERSIONS.contains(&bv) {
+                    return Err(reject(id, RpcError::unsupported(Some(bv))));
+                }
+                if bv == PROTOCOL_VERSION {
+                    if method == "initialize" {
+                        return Err(reject(id, RpcError::unsupported(Some(bv))));
+                    }
+                    if !meta.is_some_and(|m| m.get(META_CAPABILITIES).is_some_and(Value::is_object))
+                    {
+                        return Err(reject(
+                            id,
+                            RpcError::new(
+                                INVALID_PARAMS,
+                                format!(
+                                    "Invalid params: `_meta` must include \"{META_CAPABILITIES}\""
+                                ),
+                            ),
+                        ));
+                    }
+                    (true, Some(bv.to_string()))
+                } else {
+                    (false, Some(bv.to_string()))
+                }
+            }
+            (None, Some(_)) => {
+                return Err(reject(
+                    id,
+                    RpcError::mismatch(
+                        "Header mismatch: the MCP-Protocol-Version header is missing",
+                    ),
+                ));
+            }
+            (Some(hv), None) => {
+                if hv == PROTOCOL_VERSION {
+                    if method == "initialize" {
+                        return Err(reject(id, RpcError::unsupported(Some(hv))));
+                    }
+                    return Err(reject(
+                        id,
+                        RpcError::new(
+                            INVALID_PARAMS,
+                            format!("Invalid params: `_meta` must include \"{META_VERSION}\""),
+                        ),
+                    ));
+                }
+                if !LEGACY_VERSIONS.contains(&hv) {
+                    return Err(reject(id, RpcError::unsupported(Some(hv))));
+                }
+                let negotiated = if method == "initialize" {
+                    negotiate_legacy_version(&params, id)?
+                } else {
+                    hv
+                };
+                (false, Some(negotiated.to_string()))
+            }
+            (None, None) => {
+                let version = if method == "initialize" {
+                    negotiate_legacy_version(&params, id)?
+                } else {
+                    DEFAULT_LEGACY_VERSION
+                };
+                (false, Some(version.to_string()))
+            }
+        }
+    } else {
+        // Notifications don't carry a request version in 2026-07-28 or
+        // 2025-03-26, while 2025-06-18 / 2025-11-25 send MCP-Protocol-Version.
+        if let Some(hv) = headers.protocol_version.as_deref()
+            && !SUPPORTED_VERSIONS.contains(&hv)
         {
-            return Err(reject(
-                id,
-                RpcError::unsupported(headers.protocol_version.as_deref().or(meta_version)),
-            ));
+            return Err(reject(id, RpcError::unsupported(Some(hv))));
         }
-        let Some(header_version) = headers.protocol_version.as_deref() else {
-            return Err(reject(
-                id,
-                RpcError::mismatch("Header mismatch: the MCP-Protocol-Version header is missing"),
-            ));
-        };
-        let Some(body_version) = meta_version else {
-            return Err(reject(
-                id,
-                RpcError::new(
-                    INVALID_PARAMS,
-                    format!("Invalid params: `_meta` must include \"{META_VERSION}\""),
-                ),
-            ));
-        };
-        if header_version != body_version {
-            return Err(reject(
-                id,
-                RpcError::mismatch(format!(
-                    "Header mismatch: MCP-Protocol-Version header value '{header_version}' does not match body value '{body_version}'"
-                )),
-            ));
-        }
-        if !SUPPORTED_VERSIONS.contains(&body_version) {
-            return Err(reject(id, RpcError::unsupported(Some(body_version))));
-        }
-        if !meta.is_some_and(|m| m.get(META_CAPABILITIES).is_some_and(Value::is_object)) {
-            return Err(reject(
-                id,
-                RpcError::new(
-                    INVALID_PARAMS,
-                    format!("Invalid params: `_meta` must include \"{META_CAPABILITIES}\""),
-                ),
-            ));
-        }
-        protocol_version = Some(body_version.to_string());
-    }
+        let strict = headers.protocol_version.as_deref() == Some(PROTOCOL_VERSION);
+        (strict, None)
+    };
 
     match headers.method.as_deref() {
-        None => {
+        None if strict => {
             return Err(reject(
                 id,
                 RpcError::mismatch("Header mismatch: the Mcp-Method header is missing"),
@@ -396,7 +456,7 @@ pub fn read(body: &[u8], headers: &Headers) -> Result<Message, Rejected> {
                 )),
             ));
         }
-        Some(_) => {}
+        _ => {}
     }
     let name_field = match method {
         "tools/call" | "prompts/get" => Some("name"),
@@ -413,35 +473,75 @@ pub fn read(body: &[u8], headers: &Headers) -> Result<Message, Rejected> {
                 ),
             ));
         };
-        let Some(raw) = headers.name.as_deref() else {
-            return Err(reject(
-                id,
-                RpcError::mismatch("Header mismatch: the Mcp-Name header is missing"),
-            ));
-        };
-        let Some(header_name) = decode_header_value(raw) else {
-            return Err(reject(
-                id,
-                RpcError::mismatch("Header mismatch: the Mcp-Name header isn't valid Base64"),
-            ));
-        };
-        if header_name != body_name {
-            return Err(reject(
-                id,
-                RpcError::mismatch(format!(
-                    "Header mismatch: Mcp-Name header value '{header_name}' does not match body value '{body_name}'"
-                )),
-            ));
+        match headers.name.as_deref() {
+            None if strict => {
+                return Err(reject(
+                    id,
+                    RpcError::mismatch("Header mismatch: the Mcp-Name header is missing"),
+                ));
+            }
+            None => {}
+            Some(raw) => {
+                let Some(header_name) = decode_header_value(raw) else {
+                    return Err(reject(
+                        id,
+                        RpcError::mismatch(
+                            "Header mismatch: the Mcp-Name header isn't valid Base64",
+                        ),
+                    ));
+                };
+                if header_name != body_name {
+                    return Err(reject(
+                        id,
+                        RpcError::mismatch(format!(
+                            "Header mismatch: Mcp-Name header value '{header_name}' does not match body value '{body_name}'"
+                        )),
+                    ));
+                }
+            }
         }
     }
+
+    let client = meta
+        .and_then(|m| m.get(META_CLIENT))
+        .or_else(|| {
+            (method == "initialize")
+                .then(|| params.get("clientInfo"))
+                .flatten()
+        })
+        .cloned();
 
     Ok(Message {
         id: id.cloned(),
         method: method.to_string(),
-        client: meta.and_then(|m| m.get(META_CLIENT)).cloned(),
+        client,
         params,
         protocol_version,
     })
+}
+
+/// Negotiates a legacy Streamable HTTP protocol version for `initialize`.
+/// Echoes the client's requested version when it is a supported legacy
+/// version; otherwise falls back to [`LATEST_LEGACY_VERSION`] per the MCP
+/// 2025-xx version negotiation rules.
+fn negotiate_legacy_version<'a>(
+    params: &'a Map<String, Value>,
+    id: Option<&Value>,
+) -> Result<&'a str, Rejected> {
+    let Some(requested) = params.get("protocolVersion").and_then(Value::as_str) else {
+        return Err(Rejected {
+            id: id.cloned(),
+            error: RpcError::new(
+                INVALID_PARAMS,
+                "Invalid params: `protocolVersion` must be a string",
+            ),
+        });
+    };
+    if LEGACY_VERSIONS.contains(&requested) {
+        Ok(requested)
+    } else {
+        Ok(LATEST_LEGACY_VERSION)
+    }
 }
 
 /// Why a document isn't acceptable JSON.
@@ -686,6 +786,20 @@ pub fn check_param_headers(
     args: &Value,
     headers: &Headers,
 ) -> Result<(), RpcError> {
+    check_param_headers_mode(tool, args, headers, true)
+}
+
+/// Checks the `Mcp-Param-*` headers a tool declares against its arguments.
+/// When `require_present` is true (strict MCP 2026-07-28), every non-null
+/// declared argument must have its matching header present. When false
+/// (legacy Streamable HTTP), missing headers are allowed, while any
+/// `Mcp-Param-*` header that *is* sent is still checked against the body.
+pub fn check_param_headers_mode(
+    tool: &McpTool,
+    args: &Value,
+    headers: &Headers,
+    require_present: bool,
+) -> Result<(), RpcError> {
     for p in &tool.param_headers {
         if headers.repeated.iter().any(|r| r == &p.header)
             || headers
@@ -708,6 +822,7 @@ pub fn check_param_headers(
         let header = headers.param(&p.header);
         match (value, header) {
             (None, None) => {}
+            (Some(_), None) if !require_present => {}
             (Some(_), None) => {
                 return Err(RpcError::mismatch(format!(
                     "Header mismatch: the Mcp-Param-{} header is missing",
@@ -789,8 +904,8 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// A successful JSON-RPC response. Adds `resultType` and, when given, the
-/// server's identity in `_meta`.
+/// A successful MCP 2026-07-28 JSON-RPC response. Adds `resultType` and,
+/// when given, the server's identity in `_meta`.
 pub fn result(id: &Value, mut result: Map<String, Value>, server: Option<&ServerInfo>) -> Value {
     result.insert("resultType".into(), json!("complete"));
     if let Some(s) = server {
@@ -802,6 +917,12 @@ pub fn result(id: &Value, mut result: Map<String, Value>, server: Option<&Server
     json!({ "jsonrpc": "2.0", "id": id, "result": result })
 }
 
+/// A successful legacy Streamable HTTP (2025-xx) JSON-RPC response, without
+/// 2026-07-28 `resultType` or `_meta` wrappers.
+pub fn legacy_result(id: &Value, result: Map<String, Value>) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "result": result })
+}
+
 /// A tool result that reports an error to the model, so it can react.
 pub fn tool_error(text: impl Into<String>) -> Map<String, Value> {
     let mut out = Map::new();
@@ -810,6 +931,20 @@ pub fn tool_error(text: impl Into<String>) -> Map<String, Value> {
         json!([{ "type": "text", "text": text.into() }]),
     );
     out.insert("isError".into(), json!(true));
+    out
+}
+
+/// The stateless `initialize` result for legacy Streamable HTTP clients
+/// (`2025-11-25`, `2025-06-18`, `2025-03-26`).
+pub fn initialize(mcp: &McpEndpoint, protocol_version: &str) -> Map<String, Value> {
+    let mut out = Map::new();
+    out.insert("protocolVersion".into(), json!(protocol_version));
+    // No `listChanged`: change notifications aren't supported yet.
+    out.insert("capabilities".into(), json!({ "tools": {} }));
+    out.insert("serverInfo".into(), mcp.server.to_json());
+    if let Some(i) = &mcp.instructions {
+        out.insert("instructions".into(), json!(i));
+    }
     out
 }
 
@@ -833,8 +968,8 @@ pub fn list_varies_by_caller(mcp: &McpEndpoint) -> bool {
     mcp.list_tools == ListTools::Permitted && mcp.tools.iter().any(|t| t.own.auth.is_some())
 }
 
-/// The `tools/list` result, with the tools `visible` lets through, in name
-/// order.
+/// The `tools/list` result for MCP 2026-07-28, with the tools `visible` lets
+/// through, in name order.
 pub fn list_tools(mcp: &McpEndpoint, visible: impl Fn(&McpTool) -> bool) -> Map<String, Value> {
     let tools: Vec<Value> = mcp
         .tools
@@ -851,6 +986,23 @@ pub fn list_tools(mcp: &McpEndpoint, visible: impl Fn(&McpTool) -> bool) -> Map<
     out.insert("tools".into(), Value::Array(tools));
     out.insert("ttlMs".into(), json!(mcp.list_ttl.as_millis() as u64));
     out.insert("cacheScope".into(), json!(scope));
+    out
+}
+
+/// The `tools/list` result for legacy Streamable HTTP (2025-xx) clients,
+/// with the tools `visible` lets through, in name order.
+pub fn legacy_list_tools(
+    mcp: &McpEndpoint,
+    visible: impl Fn(&McpTool) -> bool,
+) -> Map<String, Value> {
+    let tools: Vec<Value> = mcp
+        .tools
+        .iter()
+        .filter(|t| visible(t))
+        .map(McpTool::definition)
+        .collect();
+    let mut out = Map::new();
+    out.insert("tools".into(), Value::Array(tools));
     out
 }
 
@@ -1108,20 +1260,13 @@ mod tests {
     #[test]
     fn checks_versions_and_headers() {
         let body = call("a", json!({}));
-        // Old clients: `initialize`, or no version anywhere.
+        // Strict 2026-07-28 rejects `initialize`.
         let init = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#;
-        let err = read(
-            init,
-            &Headers {
-                method: Some("initialize".into()),
-                ..Default::default()
-            },
-        )
-        .unwrap_err();
+        let err = read(init, &headers("initialize", None)).unwrap_err();
         assert_eq!(err.error.code, UNSUPPORTED_PROTOCOL_VERSION);
         assert_eq!(
             err.error.data.unwrap()["supported"],
-            json!([PROTOCOL_VERSION])
+            json!(SUPPORTED_VERSIONS)
         );
         assert_eq!(err.id, Some(json!(1)));
 
@@ -1156,6 +1301,128 @@ mod tests {
         let mut h = headers("tools/call", Some("a"));
         h.invalid.push("Mcp-Name".into());
         assert_eq!(code(&body, &h), HEADER_MISMATCH);
+    }
+
+    #[test]
+    fn accepts_legacy_streamable_http() {
+        // `initialize` echoes supported legacy versions and falls back to 2025-11-25.
+        for ver in LEGACY_VERSIONS {
+            let init = serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": ver,
+                    "capabilities": {},
+                    "clientInfo": {"name": "claude-code", "version": "1.2.3"}
+                }
+            }))
+            .unwrap();
+            let m = read(&init, &Headers::default()).unwrap();
+            assert!(!m.is_strict());
+            assert_eq!(m.method, "initialize");
+            assert_eq!(m.protocol_version.as_deref(), Some(*ver));
+            assert_eq!(m.client.as_ref().unwrap()["name"], "claude-code");
+        }
+        let init_other = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{}}}"#;
+        let m = read(init_other, &Headers::default()).unwrap();
+        assert_eq!(m.protocol_version.as_deref(), Some(LATEST_LEGACY_VERSION));
+
+        let init_missing_ver = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+        assert_eq!(code(init_missing_ver, &Headers::default()), INVALID_PARAMS);
+
+        // `notifications/initialized` works with or without legacy MCP-Protocol-Version.
+        let note = br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+        assert!(read(note, &Headers::default()).unwrap().is_notification());
+        let h_legacy = Headers {
+            protocol_version: Some("2025-11-25".into()),
+            ..Default::default()
+        };
+        assert!(read(note, &h_legacy).unwrap().is_notification());
+        // Strict 2026-07-28 still requires `Mcp-Method` on notifications.
+        let h_strict_no_method = Headers {
+            protocol_version: Some(PROTOCOL_VERSION.into()),
+            ..Default::default()
+        };
+        assert_eq!(code(note, &h_strict_no_method), HEADER_MISMATCH);
+        // Unsupported version header on notification is rejected.
+        let h_bad_ver = Headers {
+            protocol_version: Some("2030-01-01".into()),
+            ..Default::default()
+        };
+        assert_eq!(code(note, &h_bad_ver), UNSUPPORTED_PROTOCOL_VERSION);
+
+        // `tools/list`, `tools/call`, and `ping` work across 2025-11-25, 2025-06-18, and 2025-03-26 (no header).
+        let call_body = br#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_forecast","arguments":{"city":"Lisbon"}}}"#;
+        for (hdr_ver, want_ver) in [
+            (Some("2025-11-25"), "2025-11-25"),
+            (Some("2025-06-18"), "2025-06-18"),
+            (None, "2025-03-26"),
+        ] {
+            let h = Headers {
+                protocol_version: hdr_ver.map(String::from),
+                ..Default::default()
+            };
+            let m = read(call_body, &h).unwrap();
+            assert!(!m.is_strict());
+            assert_eq!(m.protocol_version.as_deref(), Some(want_ver));
+            assert_eq!(
+                m.tool_call(),
+                Some(("get_forecast", json!({"city": "Lisbon"})))
+            );
+        }
+
+        // `params: null` and `arguments: null` are treated as empty objects.
+        let null_params = br#"{"jsonrpc":"2.0","id":3,"method":"ping","params":null}"#;
+        assert_eq!(read(null_params, &h_legacy).unwrap().method, "ping");
+        let null_args = br#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"status","arguments":null}}"#;
+        assert_eq!(
+            read(null_args, &h_legacy).unwrap().tool_call(),
+            Some(("status", json!({})))
+        );
+
+        // Anti-smuggling still holds in legacy mode: mismatched headers & duplicate keys are rejected.
+        let spoof_method = Headers {
+            protocol_version: Some("2025-11-25".into()),
+            method: Some("tools/list".into()),
+            ..Default::default()
+        };
+        assert_eq!(code(call_body, &spoof_method), HEADER_MISMATCH);
+        let spoof_name = Headers {
+            protocol_version: Some("2025-11-25".into()),
+            name: Some("other_tool".into()),
+            ..Default::default()
+        };
+        assert_eq!(code(call_body, &spoof_name), HEADER_MISMATCH);
+        let dup = br#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read","name":"delete"}}"#;
+        assert_eq!(code(dup, &h_legacy), INVALID_REQUEST);
+        assert_eq!(code(call_body, &h_bad_ver), UNSUPPORTED_PROTOCOL_VERSION);
+
+        // Param headers: optional in legacy mode, still rejected when mismatched or spoofed.
+        let schema = json!({"type": "object", "properties": {
+            "region": {"type": "string", "x-mcp-header": "Region"}
+        }});
+        let t = tool(super::super::param_headers(&schema).unwrap());
+        assert!(
+            check_param_headers_mode(&t, &json!({"region": "eu"}), &Headers::default(), false)
+                .is_ok()
+        );
+        let wrong_param = Headers {
+            params: vec![("mcp-param-region".into(), "us".into())],
+            ..Default::default()
+        };
+        assert_eq!(
+            check_param_headers_mode(&t, &json!({"region": "eu"}), &wrong_param, false)
+                .unwrap_err()
+                .code,
+            HEADER_MISMATCH
+        );
+        assert_eq!(
+            check_param_headers_mode(&t, &json!({}), &wrong_param, false)
+                .unwrap_err()
+                .code,
+            HEADER_MISMATCH
+        );
     }
 
     #[test]
@@ -1295,10 +1562,24 @@ mod tests {
         let mcp = endpoint(vec![secret, open], ListTools::Permitted);
 
         let d = discover(&mcp);
-        assert_eq!(d["supportedVersions"], json!([PROTOCOL_VERSION]));
+        assert_eq!(d["supportedVersions"], json!(SUPPORTED_VERSIONS));
         assert_eq!(d["capabilities"], json!({"tools": {}}));
         assert_eq!(d["instructions"], "Be nice.");
         assert_eq!(d["ttlMs"], 60_000);
+
+        let init = initialize(&mcp, "2025-11-25");
+        assert_eq!(init["protocolVersion"], "2025-11-25");
+        assert_eq!(init["capabilities"], json!({"tools": {}}));
+        assert_eq!(init["serverInfo"], json!({"name": "acme", "version": "1"}));
+        assert_eq!(init["instructions"], "Be nice.");
+        let legacy_r = legacy_result(&json!(1), init);
+        assert!(legacy_r["result"].get("resultType").is_none());
+        assert!(legacy_r["result"].get("_meta").is_none());
+
+        let legacy_all = legacy_list_tools(&mcp, |_| true);
+        assert_eq!(legacy_all["tools"].as_array().unwrap().len(), 2);
+        assert!(legacy_all.get("ttlMs").is_none());
+        assert!(legacy_all.get("cacheScope").is_none());
 
         let all = list_tools(&mcp, |_| true);
         assert_eq!(all["tools"].as_array().unwrap().len(), 2);
