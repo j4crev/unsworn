@@ -73,10 +73,18 @@ enum Command {
         no_build: bool,
     },
     /// Serve with file watching, every runtime started up front, and
-    /// detailed errors in responses.
+    /// detailed errors in responses. Automatically loads `.env` from the
+    /// project directory if present (unless `--no-env-file` is passed).
     Dev {
         #[arg(long)]
         listen: Option<String>,
+        /// Load environment variables from this `.env` file (default: `.env` in
+        /// the project directory if present). Process env vars always win.
+        #[arg(long, conflicts_with = "no_env_file")]
+        env_file: Option<PathBuf>,
+        /// Do not auto-load `.env` from the project directory.
+        #[arg(long)]
+        no_env_file: bool,
     },
     /// Validate the config, routes and handler references.
     Check {
@@ -277,16 +285,29 @@ fn main() -> ExitCode {
                 dev: false,
                 build: !no_build,
                 listen,
+                env_file: load::EnvFile::None,
             }))
         }
-        Command::Dev { listen } => {
+        Command::Dev {
+            listen,
+            env_file,
+            no_env_file,
+        } => {
             init_logging("text", true);
+            let env_file = if no_env_file {
+                load::EnvFile::None
+            } else if let Some(path) = env_file {
+                load::EnvFile::Path(path)
+            } else {
+                load::EnvFile::Default
+            };
             runtime.block_on(server::run(server::ServeOptions {
                 root,
                 config,
                 dev: true,
                 build: true,
                 listen,
+                env_file,
             }))
         }
         Command::Check { deep, target } => {

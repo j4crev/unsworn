@@ -326,6 +326,9 @@ pub struct PoolOptions {
     /// Environment variables workers don't inherit: the project's
     /// [`Project::secret_env`]. [`Pools::new`] fills it in.
     pub withheld_env: Vec<String>,
+    /// Extra fallback environment variables loaded from a `.env` file in `dev`
+    /// mode (process environment variables and `withheld_env` still win).
+    pub dev_env: std::collections::BTreeMap<String, String>,
     /// Records what handlers call and fetch as spans, when the project has
     /// `[telemetry]`.
     pub telemetry: Option<Arc<Tracer>>,
@@ -1029,7 +1032,9 @@ impl Pool {
         }
         let withheld: Vec<&str> = self
             .withheld()
-            .filter(|name| std::env::var_os(name).is_some())
+            .filter(|name| {
+                std::env::var_os(name).is_some() || self.opts.dev_env.contains_key(*name)
+            })
             .collect();
         if !withheld.is_empty() {
             tracing::info!(
@@ -1167,6 +1172,11 @@ impl Pool {
             Protocol::Http => server_shell(&rt.command),
             _ => shell(&rt.command),
         };
+        for (k, v) in &self.opts.dev_env {
+            if std::env::var_os(k).is_none() {
+                cmd.env(k, v);
+            }
+        }
         self.withhold_env(&mut cmd);
         cmd.current_dir(&self.opts.root)
             .env("UNSWORN_PROTOCOL", PROTOCOL_VERSION.to_string())

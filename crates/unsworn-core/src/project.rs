@@ -1469,6 +1469,15 @@ fn link_entries(routes: &mut [Route], entries: &[PolicyEntry], mcp_path: Option<
     }
 }
 
+/// Splits the body of `{env.<inner>}` into `(name, optional_default)` on the
+/// first `:-` separator (e.g. `PORT:-8080` -> `("PORT", Some("8080"))`).
+pub fn parse_env_expr(inner: &str) -> (&str, Option<&str>) {
+    match inner.split_once(":-") {
+        Some((name, default)) => (name.trim(), Some(default)),
+        None => (inner.trim(), None),
+    }
+}
+
 /// The result of compiling: a project when there are no errors, plus all
 /// diagnostics (errors and warnings).
 pub struct Compiled {
@@ -1694,6 +1703,8 @@ impl<'h> Compiler<'h> {
         } else {
             Vec::new()
         };
+
+        self.check_unsupported_env(&raw);
 
         let server = self.server(&raw);
         let server_timeout = server.timeout;
@@ -2280,6 +2291,11 @@ impl<'h> Compiler<'h> {
             .http_token
             .as_ref()
             .map(|t| self.subst_secret(t, &format!("{loc}.http_token")));
+        let dir = raw
+            .dir
+            .as_ref()
+            .map(|d| self.subst(d, &format!("{loc}.dir")))
+            .unwrap_or_else(|| "data/dimedb".into());
         Some(Arc::new(crate::dimedb::DimeDbConfig {
             mode: raw.mode,
             schema_path: raw.schema.clone(),
@@ -2288,7 +2304,7 @@ impl<'h> Compiler<'h> {
             lock_toml,
             lock_dirty,
             schema,
-            dir: raw.dir.clone().unwrap_or_else(|| "data/dimedb".into()),
+            dir,
             rules_path: raw.rules.clone(),
             expose_http: raw.expose_http,
             http_token,
@@ -2622,9 +2638,13 @@ impl<'h> Compiler<'h> {
             at,
             "spans, which carry clients' addresses, can be read on the network path",
         );
+        let service_name = t
+            .service_name
+            .as_ref()
+            .map(|s| self.subst(s, "[telemetry].service_name"));
         Some(Telemetry {
             outbound: service.clone(),
-            service_name: t.service_name.clone(),
+            service_name,
             sample,
             metrics,
             logs,
@@ -2697,14 +2717,24 @@ impl<'h> Compiler<'h> {
                 out.push_str(&rest[start..]);
                 return out;
             };
-            let name = &after[..end];
-            match self.host.env(name) {
-                Some(v) => out.push_str(&v),
-                None => self.diags.push(
-                    Diagnostic::error(loc, format!("environment variable {name} isn't set")).hint(
-                        format!("set {name}, or remove the {{env.{name}}} reference"),
+            let (name, default) = parse_env_expr(&after[..end]);
+            if name.is_empty() {
+                self.diags.push(
+                    Diagnostic::error(loc, "empty environment variable name in `{env.*}`")
+                        .hint("write `{env.NAME}` or `{env.NAME:-default}`"),
+                );
+            } else {
+                match (self.host.env(name), default) {
+                    (Some(v), Some(def)) if v.is_empty() => out.push_str(def),
+                    (Some(v), _) => out.push_str(&v),
+                    (None, Some(def)) => out.push_str(def),
+                    (None, None) => self.diags.push(
+                        Diagnostic::error(loc, format!("environment variable {name} isn't set"))
+                            .hint(format!(
+                                "set {name}, provide a default with {{env.{name}:-default}}, or remove the {{env.{name}}} reference"
+                            )),
                     ),
-                ),
+                }
             }
             rest = &after[end + 1..];
         }
@@ -2720,10 +2750,338 @@ impl<'h> Compiler<'h> {
         while let Some(start) = rest.find("{env.") {
             let after = &rest[start + 5..];
             let Some(end) = after.find('}') else { break };
-            self.secret_env.insert(after[..end].to_string());
+            let (name, _) = parse_env_expr(&after[..end]);
+            if !name.is_empty() {
+                self.secret_env.insert(name.to_string());
+            }
             rest = &after[end + 1..];
         }
         self.subst(value, loc)
+    }
+
+    /// Flags `{env.*}` placeholders written in fields that do not support
+    /// environment substitution, so they fail loudly instead of silently
+    /// behaving as literal strings.
+    fn reject_env_if_present(&mut self, value: &str, loc: &str) {
+        if value.contains("{env.") {
+            self.diags.push(
+                Diagnostic::error(
+                    loc,
+                    "`{env.*}` substitution isn't supported in this field",
+                )
+                .hint("use a literal value here; see docs/config.md#envname for fields that support `{env.NAME}`"),
+            );
+        }
+    }
+
+    fn reject_env_in_json(&mut self, value: &Value, loc: &str) {
+        match value {
+            Value::String(s) => self.reject_env_if_present(s, loc),
+            Value::Array(arr) => {
+                for (i, item) in arr.iter().enumerate() {
+                    self.reject_env_in_json(item, &format!("{loc}[{i}]"));
+                }
+            }
+            Value::Object(map) => {
+                for (k, v) in map {
+                    self.reject_env_in_json(v, &format!("{loc}.{k}"));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn check_unsupported_env_policies(&mut self, p: &RawPolicies, loc: &str) {
+        if let Some(OrOff::On(c)) = &p.cors {
+            for m in c.methods.iter().flatten() {
+                self.reject_env_if_present(m, &format!("{loc}.cors.methods"));
+            }
+            for h in c.headers.iter().flatten() {
+                self.reject_env_if_present(h, &format!("{loc}.cors.headers"));
+            }
+            for h in &c.expose {
+                self.reject_env_if_present(h, &format!("{loc}.cors.expose"));
+            }
+        }
+        if let Some(OrOff::On(rl)) = &p.rate_limit
+            && let Some(k) = &rl.key
+        {
+            self.reject_env_if_present(k, &format!("{loc}.rate_limit.key"));
+        }
+        if let Some(OrOff::On(cache)) = &p.cache {
+            if let Some(k) = &cache.key {
+                self.reject_env_if_present(k, &format!("{loc}.cache.key"));
+            }
+            for v in &cache.vary {
+                self.reject_env_if_present(v, &format!("{loc}.cache.vary"));
+            }
+        }
+        if let Some(OrOff::On(h)) = &p.response_headers {
+            for k in h.set.keys() {
+                self.reject_env_if_present(k, &format!("{loc}.response_headers.set"));
+            }
+            for r in &h.remove {
+                self.reject_env_if_present(r, &format!("{loc}.response_headers.remove"));
+            }
+        }
+        if let Some(OrOff::On(before)) = &p.before {
+            for b in before {
+                self.reject_env_if_present(b, &format!("{loc}.before"));
+            }
+        }
+        if let Some(OrOff::On(req)) = &p.require {
+            for (k, v) in req {
+                self.reject_env_if_present(k, &format!("{loc}.require"));
+                match v {
+                    config::RawRequireValue::Name(s) => {
+                        self.reject_env_if_present(s, &format!("{loc}.require.\"{k}\""));
+                    }
+                    config::RawRequireValue::Dotted(map) => {
+                        for (ik, iv) in map {
+                            self.reject_env_if_present(ik, &format!("{loc}.require.{k}"));
+                            self.reject_env_if_present(iv, &format!("{loc}.require.{k}.{ik}"));
+                        }
+                    }
+                }
+            }
+        }
+        for set in p.use_sets.iter().flatten() {
+            self.reject_env_if_present(set, &format!("{loc}.use"));
+        }
+    }
+
+    fn check_unsupported_env(&mut self, raw: &RawConfig) {
+        if let Some(r) = &raw.routes {
+            self.reject_env_if_present(&r.dir, "[routes].dir");
+        }
+        if let Some(oa) = &raw.openapi {
+            if let Some(s) = &oa.spec {
+                self.reject_env_if_present(s, "[openapi].spec");
+            }
+            if let Some(h) = &oa.handler {
+                self.reject_env_if_present(h, "[openapi].handler");
+            }
+            if let Some(t) = &oa.title {
+                self.reject_env_if_present(t, "[openapi].title");
+            }
+            if let Some(v) = &oa.version {
+                self.reject_env_if_present(v, "[openapi].version");
+            }
+        }
+        if let Some(g) = &raw.types {
+            if let Some(s) = &g.ts {
+                self.reject_env_if_present(s, "[gen].ts");
+            }
+            if let Some(s) = &g.python {
+                self.reject_env_if_present(s, "[gen].python");
+            }
+            if let Some(s) = &g.rust {
+                self.reject_env_if_present(s, "[gen].rust");
+            }
+            if let Some(go) = &g.go {
+                match go {
+                    config::RawGenGo::File(f) => self.reject_env_if_present(f, "[gen].go"),
+                    config::RawGenGo::Full(f) => {
+                        self.reject_env_if_present(&f.file, "[gen].go.file");
+                        if let Some(p) = &f.package {
+                            self.reject_env_if_present(p, "[gen].go.package");
+                        }
+                    }
+                }
+            }
+        }
+        for (name, rt) in &raw.runtimes {
+            let loc = format!("[runtimes.{name}]");
+            self.reject_env_if_present(&rt.command, &format!("{loc}.command"));
+            if let Some(b) = &rt.build {
+                self.reject_env_if_present(b, &format!("{loc}.build"));
+            }
+            for ext in &rt.extensions {
+                self.reject_env_if_present(ext, &format!("{loc}.extensions"));
+            }
+            for c in &rt.calls {
+                self.reject_env_if_present(c, &format!("{loc}.calls"));
+            }
+        }
+        for (name, scheme) in &raw.auth {
+            let loc = format!("[auth.{name}]");
+            match scheme {
+                RawAuthScheme::Jwt(j) => {
+                    if let Some(h) = &j.header {
+                        self.reject_env_if_present(h, &format!("{loc}.header"));
+                    }
+                    for a in j.algorithms.iter().flatten() {
+                        self.reject_env_if_present(a, &format!("{loc}.algorithms"));
+                    }
+                    if let Some(pr) = &j.protected_resource {
+                        for s in &pr.scopes_supported {
+                            self.reject_env_if_present(
+                                s,
+                                &format!("{loc}.protected_resource.scopes_supported"),
+                            );
+                        }
+                    }
+                }
+                RawAuthScheme::ApiKey(k) => {
+                    if let Some(h) = &k.header {
+                        self.reject_env_if_present(h, &format!("{loc}.header"));
+                    }
+                    if let Some(q) = &k.query {
+                        self.reject_env_if_present(q, &format!("{loc}.query"));
+                    }
+                }
+                RawAuthScheme::Webhook(w) => {
+                    if let Some(p) = &w.provider {
+                        self.reject_env_if_present(p, &format!("{loc}.provider"));
+                    }
+                    if let Some(h) = &w.header {
+                        self.reject_env_if_present(h, &format!("{loc}.header"));
+                    }
+                    if let Some(e) = &w.encoding {
+                        self.reject_env_if_present(e, &format!("{loc}.encoding"));
+                    }
+                    if let Some(p) = &w.prefix {
+                        self.reject_env_if_present(p, &format!("{loc}.prefix"));
+                    }
+                }
+            }
+        }
+        for (name, set) in &raw.policies {
+            self.check_unsupported_env_policies(set, &format!("[policies.{name}]"));
+        }
+        self.check_unsupported_env_policies(&raw.defaults, "[defaults]");
+        for (i, r) in raw.route.iter().enumerate() {
+            let loc = format!("[[route]][{}]", i + 1);
+            self.reject_env_if_present(&r.path, &format!("{loc}.path"));
+            if let Some(m) = &r.method {
+                for v in m.to_vec() {
+                    self.reject_env_if_present(&v, &format!("{loc}.method"));
+                }
+            }
+            if let Some(h) = &r.handler {
+                self.reject_env_if_present(h, &format!("{loc}.handler"));
+            }
+            if let Some(rt) = &r.runtime {
+                self.reject_env_if_present(rt, &format!("{loc}.runtime"));
+            }
+            if let Some(resp) = &r.respond {
+                if let Some(j) = &resp.json {
+                    self.reject_env_in_json(j, &format!("{loc}.respond.json"));
+                }
+                for k in resp.headers.keys() {
+                    self.reject_env_if_present(k, &format!("{loc}.respond.headers"));
+                }
+            }
+            if let Some(st) = &r.static_files {
+                if let Some(s) = &st.spa_fallback {
+                    self.reject_env_if_present(s, &format!("{loc}.static.spa_fallback"));
+                }
+                if let Some(s) = &st.index {
+                    self.reject_env_if_present(s, &format!("{loc}.static.index"));
+                }
+                if let Some(s) = &st.cache_control {
+                    self.reject_env_if_present(s, &format!("{loc}.static.cache_control"));
+                }
+            }
+            if let Some(config::RawProxy::Full(f)) = &r.proxy {
+                if let Some(rt) = &f.runtime {
+                    self.reject_env_if_present(rt, &format!("{loc}.proxy.runtime"));
+                }
+                if let Some(s) = &f.strip_prefix {
+                    self.reject_env_if_present(s, &format!("{loc}.proxy.strip_prefix"));
+                }
+                if let Some(s) = &f.sticky {
+                    self.reject_env_if_present(s, &format!("{loc}.proxy.sticky"));
+                }
+            }
+            if let Some(sh) = &r.shadow {
+                match sh {
+                    config::RawShadow::Handler(h) => {
+                        self.reject_env_if_present(h, &format!("{loc}.shadow"));
+                    }
+                    config::RawShadow::Full(f) => {
+                        self.reject_env_if_present(&f.handler, &format!("{loc}.shadow.handler"));
+                        if let Some(rt) = &f.runtime {
+                            self.reject_env_if_present(rt, &format!("{loc}.shadow.runtime"));
+                        }
+                    }
+                }
+            }
+            if let Some(inv) = &r.invalidates {
+                for p in inv {
+                    self.reject_env_if_present(p, &format!("{loc}.invalidates"));
+                }
+            }
+            self.check_unsupported_env_policies(&r.policies(), &loc);
+        }
+        for (i, f) in raw.function.iter().enumerate() {
+            let loc = format!("[[function]][{}]", i + 1);
+            self.reject_env_if_present(&f.name, &format!("{loc}.name"));
+            self.reject_env_if_present(&f.handler, &format!("{loc}.handler"));
+            if let Some(rt) = &f.runtime {
+                self.reject_env_if_present(rt, &format!("{loc}.runtime"));
+            }
+        }
+        for (name, o) in &raw.outbound {
+            let loc = format!("[outbound.{name}]");
+            for m in o.methods.iter().flatten() {
+                self.reject_env_if_present(m, &format!("{loc}.methods"));
+            }
+            for p in o.paths.iter().flatten() {
+                self.reject_env_if_present(p, &format!("{loc}.paths"));
+            }
+        }
+        if let Some(t) = &raw.telemetry {
+            self.reject_env_if_present(&t.outbound, "[telemetry].outbound");
+        }
+        if let Some(m) = &raw.mcp {
+            self.reject_env_if_present(&m.path, "[mcp].path");
+            if let Some(n) = &m.name {
+                self.reject_env_if_present(n, "[mcp].name");
+            }
+            if let Some(v) = &m.version {
+                self.reject_env_if_present(v, "[mcp].version");
+            }
+            if let Some(t) = &m.title {
+                self.reject_env_if_present(t, "[mcp].title");
+            }
+            if let Some(i) = &m.instructions {
+                self.reject_env_if_present(i, "[mcp].instructions");
+            }
+            self.check_unsupported_env_policies(&m.policies(), "[mcp]");
+            for (i, tool) in m.tool.iter().enumerate() {
+                let loc = format!("[[mcp.tool]][{}]", i + 1);
+                self.reject_env_if_present(&tool.name, &format!("{loc}.name"));
+                if let Some(t) = &tool.title {
+                    self.reject_env_if_present(t, &format!("{loc}.title"));
+                }
+                if let Some(d) = &tool.description {
+                    self.reject_env_if_present(d, &format!("{loc}.description"));
+                }
+                if let Some(h) = &tool.handler {
+                    self.reject_env_if_present(h, &format!("{loc}.handler"));
+                }
+                if let Some(rt) = &tool.runtime {
+                    self.reject_env_if_present(rt, &format!("{loc}.runtime"));
+                }
+                self.check_unsupported_env_policies(&tool.policies(), &loc);
+            }
+        }
+        if let Some(d) = &raw.dimedb {
+            self.reject_env_if_present(&d.schema, "[dimedb].schema");
+            if let Some(r) = &d.rules {
+                self.reject_env_if_present(r, "[dimedb].rules");
+            }
+            if let Some(p) = &d.prefix {
+                self.reject_env_if_present(p, "[dimedb].prefix");
+            }
+            for c in d.mcp_commands.iter().flatten() {
+                self.reject_env_if_present(c, "[dimedb].mcp_commands");
+            }
+            for t in d.mcp_tables.iter().flatten() {
+                self.reject_env_if_present(t, "[dimedb].mcp_tables");
+            }
+        }
     }
 
     /// Reports a URL Unsworn fetches that isn't `http://` or `https://`.
@@ -2776,7 +3134,11 @@ impl<'h> Compiler<'h> {
 
     fn server(&mut self, raw: &RawConfig) -> Server {
         let s = &raw.server;
-        if let Some(listen) = &s.listen
+        let reported = self.diags.items.len();
+        let listen = s.listen.as_ref().map(|l| self.subst(l, "[server].listen"));
+        if let Some(listen) = &listen
+            && !self.unresolved(listen)
+            && self.diags.items.len() == reported
             && listen.parse::<std::net::SocketAddr>().is_err()
         {
             self.diags.push(Diagnostic::error(
@@ -2796,7 +3158,12 @@ impl<'h> Compiler<'h> {
                 "idle_timeout must be longer than 0",
             );
         }
-        if s.trusted_proxies.iter().any(|t| t == "all") {
+        let trusted_proxies: Vec<String> = s
+            .trusted_proxies
+            .iter()
+            .map(|p| self.subst(p, "[server].trusted_proxies"))
+            .collect();
+        if trusted_proxies.iter().any(|t| t == "all") {
             self.diags.push(
                 Diagnostic::warning(
                     "[server].trusted_proxies",
@@ -2805,30 +3172,37 @@ impl<'h> Compiler<'h> {
                 .hint("list the addresses or ranges of your load balancer instead, or make sure nothing but it can reach Unsworn's port"),
             );
         }
-        let tls = s.tls.as_ref().map(|t| (t.cert.clone(), t.key.clone()));
-        if let Some((cert, key)) = &tls {
-            for (name, path) in [("cert", cert), ("key", key)] {
-                if !self.host.exists(path) {
+        let tls = s.tls.as_ref().map(|t| {
+            let before_cert = self.diags.items.len();
+            let cert = self.subst(&t.cert, "[server.tls].cert");
+            let cert_ok = self.diags.items.len() == before_cert;
+            let before_key = self.diags.items.len();
+            let key = self.subst(&t.key, "[server.tls].key");
+            let key_ok = self.diags.items.len() == before_key;
+            for (name, path, ok) in [("cert", &cert, cert_ok), ("key", &key, key_ok)] {
+                if ok && !self.unresolved(path) && !self.host.exists(path) {
                     self.diags.error(
                         format!("[server.tls].{name}"),
                         format!("file \"{path}\" not found"),
                     );
                 }
             }
-        }
+            (cert, key)
+        });
+        let admin_listen = s
+            .admin_listen
+            .as_ref()
+            .map(|l| self.subst(l, "[server].admin_listen"));
         Server {
-            listen: s
-                .listen
-                .clone()
-                .unwrap_or_else(|| config::DEFAULT_LISTEN.into()),
+            listen: listen.unwrap_or_else(|| config::DEFAULT_LISTEN.into()),
             listen_set: s.listen.is_some(),
             max_body: s.max_body.map_or(1024 * 1024, |b| b.0),
             timeout: s.timeout.map_or(Duration::from_secs(30), |d| d.0),
             trailing_slash: s.trailing_slash,
             tls,
             compression: s.compression,
-            trusted_proxies: s.trusted_proxies.clone(),
-            admin_listen: s.admin_listen.clone(),
+            trusted_proxies,
+            admin_listen,
             response_validation: s.response_validation,
             shutdown_timeout: s.shutdown_timeout.map_or(Duration::from_secs(10), |d| d.0),
             max_connections: s.max_connections.unwrap_or(10_000) as usize,
@@ -3058,16 +3432,22 @@ impl<'h> Compiler<'h> {
                         }
                         JwtKeys::Secret(secret)
                     } else {
-                        let path = j.public_key.clone().unwrap_or_default();
-                        self.files.push(path.clone());
-                        match self.host.read(&path) {
-                            Some(pem) => JwtKeys::PublicKey(pem),
-                            None => {
-                                self.diags.error(
-                                    format!("{loc}.public_key"),
-                                    format!("file \"{path}\" not found"),
-                                );
-                                continue;
+                        let raw_path = j.public_key.as_deref().unwrap_or_default();
+                        let at = format!("{loc}.public_key");
+                        let reported = self.diags.items.len();
+                        let path = self.subst(raw_path, &at);
+                        if self.unresolved(&path) {
+                            JwtKeys::PublicKey(String::new())
+                        } else if self.diags.items.len() != reported {
+                            continue;
+                        } else {
+                            self.files.push(path.clone());
+                            match self.host.read(&path) {
+                                Some(pem) => JwtKeys::PublicKey(pem),
+                                None => {
+                                    self.diags.error(at, format!("file \"{path}\" not found"));
+                                    continue;
+                                }
                             }
                         }
                     };
@@ -3103,13 +3483,29 @@ impl<'h> Compiler<'h> {
                         .iter()
                         .map(|a| self.subst(a, &loc))
                         .collect();
-                    let protected_resource =
-                        j.protected_resource.as_ref().map(|p| ProtectedResource {
-                            resource: p.resource.clone(),
-                            authorization_servers: p.authorization_servers.clone(),
-                            scopes_supported: p.scopes_supported.clone(),
-                            resource_name: p.resource_name.clone(),
+                    let protected_resource = j.protected_resource.as_ref().map(|p| {
+                        let resource =
+                            self.subst(&p.resource, &format!("{loc}.protected_resource.resource"));
+                        let authorization_servers = p
+                            .authorization_servers
+                            .iter()
+                            .map(|s| {
+                                self.subst(
+                                    s,
+                                    &format!("{loc}.protected_resource.authorization_servers"),
+                                )
+                            })
+                            .collect();
+                        let resource_name = p.resource_name.as_ref().map(|n| {
+                            self.subst(n, &format!("{loc}.protected_resource.resource_name"))
                         });
+                        ProtectedResource {
+                            resource,
+                            authorization_servers,
+                            scopes_supported: p.scopes_supported.clone(),
+                            resource_name,
+                        }
+                    });
                     if protected_resource.is_some() && audience.is_empty() {
                         self.diags.push(
                             Diagnostic::error(
@@ -3397,11 +3793,16 @@ impl<'h> Compiler<'h> {
                 "`token` is only used with an https:// `url` (a Redis REST API)",
             ));
         }
+        let prefix = store
+            .prefix
+            .as_ref()
+            .map(|p| self.subst(p, "[store].prefix"))
+            .unwrap_or_default();
         StoreConfig {
             backend: store.backend,
             url,
             token,
-            prefix: store.prefix.unwrap_or_default(),
+            prefix,
             on_error: store.on_error,
         }
     }
@@ -3627,7 +4028,12 @@ impl<'h> Compiler<'h> {
         own.cors = raw.cors.as_ref().map(|c| match c {
             OrOff::Off => OrOff::Off,
             OrOff::On(c) => {
-                let origins = c.origins.to_vec();
+                let origins: Vec<String> = c
+                    .origins
+                    .to_vec()
+                    .iter()
+                    .map(|o| self.subst(o, &format!("{loc}.cors.origins")))
+                    .collect();
                 let any_origin = origins.iter().any(|o| o == "*");
                 // Browsers refuse `*` with credentials. Answering every
                 // origin by name instead would let any website read
@@ -3655,23 +4061,51 @@ impl<'h> Compiler<'h> {
             None => None,
             Some(OrOff::Off) => Some(OrOff::Off),
             Some(OrOff::On(r)) => {
-                for entry in r.allow.iter().chain(&r.deny) {
-                    if !valid_ip_or_cidr(entry) {
+                let mut allow = Vec::with_capacity(r.allow.len());
+                for entry in &r.allow {
+                    let reported = self.diags.items.len();
+                    let resolved = self.subst(entry, &format!("{loc}.ip.allow"));
+                    if self.diags.items.len() == reported
+                        && !self.unresolved(&resolved)
+                        && !valid_ip_or_cidr(&resolved)
+                    {
                         self.diags.error(
                             format!("{loc}.ip"),
-                            format!("\"{entry}\" isn't an IP address or CIDR like \"10.0.0.0/8\""),
+                            format!(
+                                "\"{resolved}\" isn't an IP address or CIDR like \"10.0.0.0/8\""
+                            ),
                         );
                     }
+                    allow.push(resolved);
                 }
-                Some(OrOff::On(crate::policy::IpRules {
-                    allow: r.allow.clone(),
-                    deny: r.deny.clone(),
-                }))
+                let mut deny = Vec::with_capacity(r.deny.len());
+                for entry in &r.deny {
+                    let reported = self.diags.items.len();
+                    let resolved = self.subst(entry, &format!("{loc}.ip.deny"));
+                    if self.diags.items.len() == reported
+                        && !self.unresolved(&resolved)
+                        && !valid_ip_or_cidr(&resolved)
+                    {
+                        self.diags.error(
+                            format!("{loc}.ip"),
+                            format!(
+                                "\"{resolved}\" isn't an IP address or CIDR like \"10.0.0.0/8\""
+                            ),
+                        );
+                    }
+                    deny.push(resolved);
+                }
+                Some(OrOff::On(crate::policy::IpRules { allow, deny }))
             }
         };
         own.origin = raw.origin.as_ref().map(|o| match o {
             OrOff::Off => OrOff::Off,
-            OrOff::On(o) => OrOff::On(o.allow.clone()),
+            OrOff::On(o) => OrOff::On(
+                o.allow
+                    .iter()
+                    .map(|a| self.subst(a, &format!("{loc}.origin.allow")))
+                    .collect(),
+            ),
         });
         own.rate_limit = match &raw.rate_limit {
             None => None,
@@ -3730,7 +4164,10 @@ impl<'h> Compiler<'h> {
                 set: h
                     .set
                     .iter()
-                    .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
+                    .map(|(k, v)| {
+                        let val = self.subst(v, &format!("{loc}.response_headers.set.{k}"));
+                        (k.to_ascii_lowercase(), val)
+                    })
                     .collect(),
                 remove: h.remove.iter().map(|k| k.to_ascii_lowercase()).collect(),
             }),
@@ -4001,10 +4438,14 @@ impl<'h> Compiler<'h> {
             1 => {
                 let action = self.action(r, &loc);
                 if let Some(action) = action {
+                    let host = r
+                        .host
+                        .as_ref()
+                        .map(|h| self.subst(h, &format!("{loc}.host")).to_ascii_lowercase());
                     drafts.push(Draft {
                         methods,
                         path: r.path.clone(),
-                        host: r.host.as_ref().map(|h| h.to_ascii_lowercase()),
+                        host,
                         action,
                         source,
                         own: layer,
@@ -4039,17 +4480,21 @@ impl<'h> Compiler<'h> {
             }
             let body = match (&resp.json, &resp.text) {
                 (Some(j), _) => RespondBody::Json(j.clone()),
-                (None, Some(t)) => RespondBody::Text(t.clone()),
+                (None, Some(t)) => RespondBody::Text(self.subst(t, &format!("{loc}.respond.text"))),
                 _ => RespondBody::None,
             };
+            let headers = resp
+                .headers
+                .iter()
+                .map(|(k, v)| {
+                    let val = self.subst(v, &format!("{loc}.respond.headers.{k}"));
+                    (k.to_ascii_lowercase(), val)
+                })
+                .collect();
             return Some(Action::Respond {
                 status: resp.status,
                 body,
-                headers: resp
-                    .headers
-                    .iter()
-                    .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
-                    .collect(),
+                headers,
             });
         }
         if let Some(red) = &r.redirect {
@@ -4059,20 +4504,25 @@ impl<'h> Compiler<'h> {
                     "a redirect status must be 3xx",
                 );
             }
+            let to = self.subst(&red.to, &format!("{loc}.redirect.to"));
             return Some(Action::Redirect {
-                to: red.to.clone(),
+                to,
                 status: red.status,
             });
         }
         if let Some(st) = &r.static_files {
-            if !self.host.exists(&st.dir) {
-                self.diags.error(
-                    format!("{loc}.static.dir"),
-                    format!("directory \"{}\" not found", st.dir),
-                );
+            let at = format!("{loc}.static.dir");
+            let reported = self.diags.items.len();
+            let dir = self.subst(&st.dir, &at);
+            if self.diags.items.len() == reported
+                && !self.unresolved(&dir)
+                && !self.host.exists(&dir)
+            {
+                self.diags
+                    .error(at, format!("directory \"{dir}\" not found"));
             }
             return Some(Action::Static {
-                dir: st.dir.trim_end_matches('/').to_string(),
+                dir: dir.trim_end_matches('/').to_string(),
                 spa_fallback: st.spa_fallback.clone(),
                 index: st.index.clone().unwrap_or_else(|| "index.html".into()),
                 cache_control: st.cache_control.clone(),

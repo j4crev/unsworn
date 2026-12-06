@@ -1090,6 +1090,76 @@ handler = "worker.py#env"
     );
 }
 
+#[test]
+fn dev_loads_dotenv_with_precedence_and_secret_isolation() {
+    if !needs_python() {
+        return;
+    }
+    let worker = r#"
+import json, os, sys
+out = sys.stdout.buffer
+def send(message):
+    out.write(json.dumps(message).encode() + b"\n")
+    out.flush()
+send({"type": "ready", "protocol": 1})
+for line in sys.stdin.buffer:
+    msg = json.loads(line)
+    if msg["type"] == "request":
+        send({"type": "response", "id": msg["id"], "status": 200, "json": {
+            "secret": os.environ.get("DEV_JWT_SECRET"),
+            "app_mode": os.environ.get("APP_MODE"),
+            "from_dotenv": os.environ.get("ONLY_IN_DOTENV"),
+        }})
+"#;
+    let cfg = r#"
+[runtimes.py]
+extensions = [".py"]
+command = "python3 worker.py"
+
+[defaults]
+auth = "none"
+
+[auth.users]
+type = "jwt"
+secret = "{env.DEV_JWT_SECRET}"
+
+[[route]]
+path = "/env"
+method = "GET"
+handler = "worker.py#env"
+response_headers = { set = { "X-Banner" = "{env.BANNER:-fallback-banner}" } }
+"#;
+    let dotenv = "\
+# local dev settings
+DEV_JWT_SECRET=0123456789abcdef0123456789abcdef
+APP_MODE=from-dotenv
+ONLY_IN_DOTENV=hello-from-dotenv
+";
+    let p = Project::new(&[
+        ("unsworn.toml", cfg),
+        ("worker.py", worker),
+        (".env", dotenv),
+    ]);
+    // Process env overrides APP_MODE from `.env`; DEV_JWT_SECRET comes from `.env` and is withheld from workers.
+    let s = p.start_with_env(&["dev"], &[("APP_MODE", "from-process")]);
+    let r = s.get("/env");
+    assert_eq!(r.status, 200, "{}\n{}", r.text(), s.logs());
+    assert_eq!(
+        r.header("x-banner"),
+        Some("fallback-banner"),
+        "{:?}",
+        r.headers
+    );
+    assert_eq!(
+        r.json(),
+        serde_json::json!({
+            "secret": null,
+            "app_mode": "from-process",
+            "from_dotenv": "hello-from-dotenv",
+        })
+    );
+}
+
 /// Keeping a variable out of a worker's environment isn't enough when the
 /// worker can read the server's: both run as one user. Linux has a way to
 /// stop that, which this is about; macOS is for development, and hasn't.

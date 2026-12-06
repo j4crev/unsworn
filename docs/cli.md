@@ -9,7 +9,7 @@ unsworn dev         # serves it, reloads on changes, verifies handler names
 |---|---|
 | `unsworn init` | Write a starter config |
 | `unsworn serve` | Run the router (`--listen`, `--log-format json`, `--no-build` for prebuilt workers); `SIGHUP` reloads |
-| `unsworn dev` | Serve with file watching, every runtime started up front, and detailed errors |
+| `unsworn dev [--env-file <path>\|--no-env-file]` | Serve with file watching, every runtime started up front, auto-loaded `.env` (if present), and detailed errors |
 | `unsworn check [--deep] [--target <t>]` | Validate config, routes and handler files; `--deep` asks workers whether every handler exists; `--target <t>` checks a deployment target |
 | `unsworn routes [--policies]` | Print the route table and each route's source, including MCP tools; `--policies` shows merged policies and each tool's arguments |
 | `unsworn plan [--check]` | Write what every route and tool enforces to `unsworn.plan`, to commit with the config; `--check` fails when it's out of date. See [`plan.md`](plan.md) |
