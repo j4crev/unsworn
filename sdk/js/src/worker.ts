@@ -430,7 +430,7 @@ function ready() {
     raw_body: true,
     calls: canCall,
     fetch: canFetch,
-    sdk: "unsworn-js/0.12.1",
+    sdk: "unsworn-js/0.13.0",
   });
 }
 
