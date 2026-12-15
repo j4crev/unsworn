@@ -1074,6 +1074,66 @@ mod tests {
     }
 
     #[test]
+    fn jwt_accepts_token_under_multi_family_algorithms() {
+        // jsonwebtoken 12 rejects Validation whose .algorithms spans multiple families
+        // (e.g. HMAC/RSA/ECDSA/EdDSA). authenticate() must check header.alg against the
+        // allowed list first and construct a single-algorithm Validation.
+        let scheme = Arc::new(Scheme::Jwt(JwtScheme {
+            name: "jwt".into(),
+            header: "authorization".into(),
+            issuer: Some("https://auth.example.com/".into()),
+            audience: vec!["api".into()],
+            algorithms: vec![
+                Algorithm::HS256,
+                Algorithm::RS256,
+                Algorithm::PS256,
+                Algorithm::ES256,
+                Algorithm::EdDSA,
+            ],
+            leeway: 0,
+            keys: JwtKeys::Secret("secret".into()),
+            protected_resource: None,
+            cached: Default::default(),
+        }));
+        let mut schemes = BTreeMap::new();
+        schemes.insert("jwt".to_string(), scheme);
+        let set = Arc::new(KeySet::from_secret("secret").unwrap());
+        let no_verdict = |_: &str| None;
+
+        let ok_tok = token(
+            json!({"sub": "u-multi", "iss": "https://auth.example.com/", "aud": "api", "exp": 2000}),
+        );
+        let ok = authenticate(
+            &jwt_req(&[]),
+            &schemes,
+            &|_| Some(set.clone()),
+            &no_verdict,
+            &Req(vec![("authorization", format!("Bearer {ok_tok}"))]),
+            1_000,
+        )
+        .expect("multi-family allowed algorithm list must validate matching token")
+        .unwrap();
+        assert_eq!(ok.claims["sub"], "u-multi");
+
+        let disallowed_tok = encode(
+            &Header::new(Algorithm::HS384),
+            &json!({"sub": "u-bad", "iss": "https://auth.example.com/", "aud": "api", "exp": 2000}),
+            &EncodingKey::from_secret(b"secret").unwrap(),
+        )
+        .unwrap();
+        let err = authenticate(
+            &jwt_req(&[]),
+            &schemes,
+            &|_| Some(set.clone()),
+            &no_verdict,
+            &Req(vec![("authorization", format!("Bearer {disallowed_tok}"))]),
+            1_000,
+        )
+        .unwrap_err();
+        assert!(matches!(err, AuthFailure::Unauthorized { .. }), "{err:?}");
+    }
+
+    #[test]
     fn jwt_rejections() {
         let expired = token(json!({"iss": "https://auth.example.com/", "aud": "api", "exp": 10}));
         let wrong_aud =
