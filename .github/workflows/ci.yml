@@ -62,6 +62,54 @@ jobs:
                       print(f"{path}: scoped package {name!r} must set publishConfig.access = \"public\" (got {access!r})", file=sys.stderr)
                       sys.exit(1)
           PY
+      - name: Verify Cargo.lock has no dual-getrandom ahash conflict
+        run: |
+          python3 - <<'PY'
+          import pathlib, sys, tomllib
+          lock = tomllib.loads(pathlib.Path("Cargo.lock").read_text())
+          for pkg in lock.get("package", []):
+              if pkg.get("name") != "ahash":
+                  continue
+              getrandom_deps = [
+                  dep for dep in pkg.get("dependencies", [])
+                  if dep == "getrandom" or dep.startswith("getrandom ")
+              ]
+              if len(getrandom_deps) > 1:
+                  print(
+                      f"Cargo.lock: ahash {pkg.get('version')} depends on multiple getrandom versions "
+                      f"({getrandom_deps}), which breaks wasm32 builds with E0464. "
+                      f"Run `cargo update -p ahash` and verify with "
+                      f"`cargo clippy -p unsworn-core -p unsworn-proto -p unsworn-wasm --target wasm32-unknown-unknown -- -D warnings`.",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+          PY
+      - name: Verify release image reuses prebuilt musl tarballs
+        run: |
+          python3 - <<'PY'
+          import pathlib, sys
+          dockerfile = pathlib.Path("Dockerfile").read_text()
+          release = pathlib.Path(".github/workflows/release.yml").read_text()
+          marker = "\nFROM debian:"
+          copy_line = "COPY --from=build /src/target/dist/unsworn /usr/local/bin/unsworn"
+          idx = dockerfile.find(marker)
+          if idx == -1 or copy_line not in dockerfile[idx + 1:]:
+              print(
+                  "Dockerfile must keep the runtime `FROM debian:` stage and "
+                  "`COPY --from=build /src/target/dist/unsworn /usr/local/bin/unsworn` line "
+                  "expected by .github/workflows/release.yml so release images reuse prebuilt musl tarballs.",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          for required in ("unsworn-*-unknown-linux-musl", "docker-ctx/Dockerfile"):
+              if required not in release:
+                  print(
+                      f".github/workflows/release.yml must reuse prebuilt musl tarballs ({required!r}) "
+                      "instead of compiling Rust under QEMU.",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+          PY
       - name: Go SDK
         working-directory: sdk/go
         run: |
